@@ -421,6 +421,8 @@ struct HostThrottleWindow {
 	shadow_passed_429: u64,
 	shadow_waited_429: u64,
 	shadow_rejected_429: u64,
+	stale_instead_of_wait: u64,
+	stale_instead_of_reject: u64,
 }
 
 struct RateProbeObservation {
@@ -495,6 +497,7 @@ struct HostThrottlePermit {
 	waited: Duration,
 	throttled: bool,
 	shadow_decision: Option<ProactiveShadowDecision>,
+	prefer_stale: bool,
 	_gate: Option<OwnedMutexGuard<()>>,
 	_deadline_slot: Option<OwnedSemaphorePermit>,
 }
@@ -577,6 +580,8 @@ struct HostThrottleObservation {
 	shadow_passed_429: u64,
 	shadow_waited_429: u64,
 	shadow_rejected_429: u64,
+	stale_instead_of_wait: u64,
+	stale_instead_of_reject: u64,
 }
 
 impl HostThrottle {
@@ -1604,7 +1609,9 @@ impl HostThrottle {
 				|| window.shadow_passed > 0
 				|| window.shadow_waited > 0
 				|| window.shadow_rejected > 0
-				|| window.shadow_wait_ms > 0;
+				|| window.shadow_wait_ms > 0
+				|| window.stale_instead_of_wait > 0
+				|| window.stale_instead_of_reject > 0;
 			if !has_activity {
 				continue;
 			}
@@ -1649,6 +1656,8 @@ impl HostThrottle {
 				shadow_passed_429: window.shadow_passed_429,
 				shadow_waited_429: window.shadow_waited_429,
 				shadow_rejected_429: window.shadow_rejected_429,
+				stale_instead_of_wait: window.stale_instead_of_wait,
+				stale_instead_of_reject: window.stale_instead_of_reject,
 			});
 		}
 		drop(states);
@@ -1663,7 +1672,17 @@ impl HostThrottle {
 		url: &reqwest::Url,
 		wait_budget: Duration,
 	) -> Result<HostThrottlePermit, HostThrottleRejection> {
-		self.acquire_with_limit(url, wait_budget, self.max_wait, None)
+		self.acquire_with_limit(url, wait_budget, self.max_wait, None, false)
+			.await
+	}
+
+	async fn acquire_preferring_stale(
+		&self,
+		url: &reqwest::Url,
+		wait_budget: Duration,
+		stale_available: bool,
+	) -> Result<HostThrottlePermit, HostThrottleRejection> {
+		self.acquire_with_limit(url, wait_budget, self.max_wait, None, stale_available)
 			.await
 	}
 
@@ -1673,7 +1692,7 @@ impl HostThrottle {
 		wait_budget: Duration,
 		shadow_decision: Option<ProactiveShadowDecision>,
 	) -> Result<HostThrottlePermit, HostThrottleRejection> {
-		self.acquire_with_limit(url, wait_budget, wait_budget, Some(shadow_decision))
+		self.acquire_with_limit(url, wait_budget, wait_budget, Some(shadow_decision), false)
 			.await
 	}
 
@@ -1699,6 +1718,7 @@ impl HostThrottle {
 				waited: Duration::ZERO,
 				throttled: false,
 				shadow_decision: None,
+				prefer_stale: false,
 				_gate: None,
 				_deadline_slot: None,
 			});
@@ -1754,6 +1774,7 @@ impl HostThrottle {
 					waited: started.elapsed(),
 					throttled: true,
 					shadow_decision,
+					prefer_stale: false,
 					_gate: None,
 					_deadline_slot: Some(deadline_slot),
 				});
@@ -1778,12 +1799,14 @@ impl HostThrottle {
 		wait_budget: Duration,
 		wait_limit: Duration,
 		inherited_shadow_decision: Option<Option<ProactiveShadowDecision>>,
+		stale_available: bool,
 	) -> Result<HostThrottlePermit, HostThrottleRejection> {
 		let Some(host) = Self::host_key(url) else {
 			return Ok(HostThrottlePermit {
 				waited: Duration::ZERO,
 				throttled: false,
 				shadow_decision: None,
+				prefer_stale: false,
 				_gate: None,
 				_deadline_slot: None,
 			});
@@ -1811,27 +1834,54 @@ impl HostThrottle {
 			} else {
 				None
 			};
-			let proactive_wait = if inherited_shadow_decision.is_none()
+			let wait_only = inherited_shadow_decision.is_none()
 				&& proactive_config
 					.as_ref()
-					.is_some_and(|config| config.mode == ProactiveThrottleMode::WaitOnly)
-				&& shadow_decision == Some(ProactiveShadowDecision::Wait)
-			{
-				Duration::from_millis(
-					state
-						.window
-						.shadow_wait_ms
-						.saturating_sub(shadow_wait_before),
-				)
-			} else {
-				Duration::ZERO
-			};
+					.is_some_and(|config| config.mode == ProactiveThrottleMode::WaitOnly);
+			if wait_only && stale_available {
+				let counter = match shadow_decision {
+					Some(ProactiveShadowDecision::Wait) => {
+						// No upstream send follows, so return the token the Wait decision reserved.
+						if let Some(shadow) = state.proactive_shadow.as_mut() {
+							shadow.tokens += 1.0;
+						}
+						Some(&mut state.window.stale_instead_of_wait)
+					}
+					Some(ProactiveShadowDecision::Reject) => {
+						Some(&mut state.window.stale_instead_of_reject)
+					}
+					_ => None,
+				};
+				if let Some(counter) = counter {
+					*counter = counter.saturating_add(1);
+					return Ok(HostThrottlePermit {
+						waited: Duration::ZERO,
+						throttled: false,
+						shadow_decision,
+						prefer_stale: true,
+						_gate: None,
+						_deadline_slot: None,
+					});
+				}
+			}
+			let proactive_wait =
+				if wait_only && shadow_decision == Some(ProactiveShadowDecision::Wait) {
+					Duration::from_millis(
+						state
+							.window
+							.shadow_wait_ms
+							.saturating_sub(shadow_wait_before),
+					)
+				} else {
+					Duration::ZERO
+				};
 			if !state.recovering && proactive_wait.is_zero() {
 				state.window.sends = state.window.sends.saturating_add(1);
 				return Ok(HostThrottlePermit {
 					waited: Duration::ZERO,
 					throttled: false,
 					shadow_decision,
+					prefer_stale: false,
 					_gate: None,
 					_deadline_slot: None,
 				});
@@ -1861,6 +1911,7 @@ impl HostThrottle {
 				wait_budget.saturating_sub(started.elapsed()),
 				wait_limit.saturating_sub(started.elapsed()),
 				Some(shadow_decision),
+				false,
 			))
 			.await;
 			if !proactive_waited.is_zero() {
@@ -1932,6 +1983,7 @@ impl HostThrottle {
 						waited,
 						throttled: true,
 						shadow_decision,
+						prefer_stale: false,
 						_gate: None,
 						_deadline_slot: None,
 					});
@@ -1957,6 +2009,7 @@ impl HostThrottle {
 						waited,
 						throttled: true,
 						shadow_decision,
+						prefer_stale: false,
 						_gate: Some(gate_guard),
 						_deadline_slot: None,
 					});
@@ -2968,6 +3021,9 @@ impl GlobalStats {
 		}
 	}
 	fn observe_host_throttle(&self, result: &Result<HostThrottlePermit, HostThrottleRejection>) {
+		if result.as_ref().is_ok_and(|permit| permit.prefer_stale) {
+			return;
+		}
 		let (outcome, wait) = match result {
 			Ok(permit) if !permit.throttled => {
 				self.throttle_passed.fetch_add(1, Ordering::Relaxed);
@@ -3888,6 +3944,8 @@ fn main() {
 								shadow_queue_peak = observation.shadow_queue_peak as u64,
 								shadow_rate_per_second = observation.shadow_rate_per_second,
 								shadow_tokens = observation.shadow_tokens,
+								stale_instead_of_wait = observation.stale_instead_of_wait,
+								stale_instead_of_reject = observation.stale_instead_of_reject,
 								"host_throttle_window"
 							);
 						}
@@ -5816,10 +5874,48 @@ async fn get_file_inner(
 	let mut deadline_fallback_response_pending = false;
 	let resp = loop {
 		let mut throttle_permit = if let Some(throttle) = &host_throttle {
-			let result = throttle
-				.acquire(&current_url, throttle_wait_budget(&config, request_started))
+			let stale_available =
+				!has_range && (stale_source.is_some() || response_cache.has_stale(&cache_key));
+			let mut result = throttle
+				.acquire_preferring_stale(
+					&current_url,
+					throttle_wait_budget(&config, request_started),
+					stale_available,
+				)
 				.await;
 			global_stats.observe_host_throttle(&result);
+			if let Some(permit) = result.as_ref().ok().filter(|permit| permit.prefer_stale) {
+				let shadow_decision = permit.shadow_decision;
+				if let Some(stale) = response_cache.get_stale(&cache_key) {
+					upstream_429_rescue.complete("stale");
+					let resp = build_stale_response(&stale, &config, &timings);
+					if let Ok(t) = timings.lock() {
+						emit_summary(&config, &summary, &t, 200, false, None, &global_stats);
+					}
+					return Err(resp);
+				}
+				if let Some(entry) = stale_source.take() {
+					upstream_429_rescue.complete("stale");
+					return transform_source_entry(
+						&source_transform_context,
+						entry,
+						&response_cache,
+						&cache_key,
+						&mut flight_guard,
+						&summary,
+						None,
+					)
+					.await;
+				}
+				result = throttle
+					.acquire_for_recovery(
+						&current_url,
+						throttle_wait_budget(&config, request_started),
+						shadow_decision,
+					)
+					.await;
+				global_stats.observe_host_throttle(&result);
+			}
 			match result {
 				Ok(permit) => Some(permit),
 				Err(rejection) => {
@@ -7794,6 +7890,7 @@ mod metrics_tests {
 			waited: Duration::from_millis(10),
 			throttled: true,
 			shadow_decision: None,
+			prefer_stale: false,
 			_gate: None,
 			_deadline_slot: None,
 		}));
@@ -7801,6 +7898,7 @@ mod metrics_tests {
 			waited: Duration::ZERO,
 			throttled: false,
 			shadow_decision: None,
+			prefer_stale: false,
 			_gate: None,
 			_deadline_slot: None,
 		}));
@@ -10357,6 +10455,109 @@ mod network_policy_tests {
 			);
 			assert!(started.elapsed() < Duration::from_millis(100));
 			assert!(!deadline_fallback.throttled);
+		});
+	}
+
+	#[test]
+	fn proactive_wait_only_prefers_stale_for_wait_and_reject() {
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_time()
+			.build()
+			.unwrap();
+		runtime.block_on(async {
+			let mut config = throttle_config("media.example");
+			let proactive = config.proactive_hosts.get_mut("media.example").unwrap();
+			proactive.mode = ProactiveThrottleMode::WaitOnly;
+			proactive.initial_requests_per_second = 8.0;
+			proactive.initial_estimated_limit = Some(8.0);
+			proactive.max_requests_per_second = 8.0;
+			let throttle = HostThrottle::new(&config).unwrap();
+			let target = reqwest::Url::parse("https://media.example/image.webp").unwrap();
+			let budget = Duration::from_secs(2);
+			let passed = throttle
+				.acquire_preferring_stale(&target, budget, true)
+				.await
+				.unwrap();
+			assert_eq!(passed.shadow_decision, Some(ProactiveShadowDecision::Pass));
+			assert!(!passed.prefer_stale);
+			let throttle_ref = &throttle;
+			let set_tokens = |tokens: f64| async move {
+				let mut states = throttle_ref.states.lock().await;
+				let shadow = states
+					.get_mut("media.example")
+					.unwrap()
+					.proactive_shadow
+					.as_mut()
+					.unwrap();
+				shadow.tokens = tokens;
+				shadow.last_refill = Instant::now();
+			};
+			set_tokens(0.0).await;
+			let started = Instant::now();
+			let waited = throttle
+				.acquire_preferring_stale(&target, budget, true)
+				.await
+				.unwrap();
+			assert_eq!(waited.shadow_decision, Some(ProactiveShadowDecision::Wait));
+			assert!(waited.prefer_stale);
+			assert!(started.elapsed() < Duration::from_millis(50));
+			{
+				let states = throttle.states.lock().await;
+				let tokens = states["media.example"]
+					.proactive_shadow
+					.as_ref()
+					.unwrap()
+					.tokens;
+				assert!(
+					(tokens - 0.0).abs() < 0.1,
+					"wait token must be refunded: {tokens}"
+				);
+			}
+			set_tokens(-100.0).await;
+			let rejected = throttle
+				.acquire_preferring_stale(&target, budget, true)
+				.await
+				.unwrap();
+			assert_eq!(
+				rejected.shadow_decision,
+				Some(ProactiveShadowDecision::Reject)
+			);
+			assert!(rejected.prefer_stale);
+			let fallback = throttle
+				.acquire_for_recovery(&target, budget, rejected.shadow_decision)
+				.await
+				.unwrap();
+			assert!(!fallback.prefer_stale);
+			{
+				let states = throttle.states.lock().await;
+				let window = &states["media.example"].window;
+				assert_eq!(window.sends, 2);
+				assert_eq!(window.stale_instead_of_wait, 1);
+				assert_eq!(window.stale_instead_of_reject, 1);
+			}
+
+			let shadow_throttle = HostThrottle::new(&throttle_config("media.example")).unwrap();
+			shadow_throttle.acquire(&target, budget).await.unwrap();
+			{
+				let mut states = shadow_throttle.states.lock().await;
+				let shadow = states
+					.get_mut("media.example")
+					.unwrap()
+					.proactive_shadow
+					.as_mut()
+					.unwrap();
+				shadow.tokens = -100.0;
+				shadow.last_refill = Instant::now();
+			}
+			let shadow_reject = shadow_throttle
+				.acquire_preferring_stale(&target, budget, true)
+				.await
+				.unwrap();
+			assert_eq!(
+				shadow_reject.shadow_decision,
+				Some(ProactiveShadowDecision::Reject)
+			);
+			assert!(!shadow_reject.prefer_stale);
 		});
 	}
 

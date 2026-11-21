@@ -208,6 +208,19 @@ impl ResponseCache {
 		None
 	}
 
+	pub fn has_stale(&self, key: &CacheKey) -> bool {
+		if !self.config.enabled || self.config.stale_max.is_zero() {
+			return false;
+		}
+		let Ok(inner) = self.entries.lock() else {
+			return false;
+		};
+		inner.map.get(key).is_some_and(|entry| {
+			let age = entry.created_at.elapsed();
+			age >= self.config.ttl && age < self.config.ttl + self.config.stale_max
+		})
+	}
+
 	/// エントリをキャッシュに格納する。
 	pub fn put(&self, key: CacheKey, entry: CacheEntry) -> bool {
 		if !self.config.enabled {
