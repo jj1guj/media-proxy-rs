@@ -18,7 +18,7 @@ RUN cd /lcms2_src && bash -c "source /app/crossfiles/meson.sh && meson build --p
 RUN cd /lcms2_src && bash -c "source /app/crossfiles/meson.sh && ninja -C build"
 RUN cd /lcms2_src && bash -c "source /app/crossfiles/meson.sh && ninja -C build install"
 
-FROM --platform=$TARGETPLATFORM public.ecr.aws/docker/library/alpine:latest AS vips
+FROM --platform=$TARGETPLATFORM alpine:latest AS vips
 RUN apk add --no-cache bash build-base expat-dev git glib-dev meson ninja pkgconf python3
 COPY crossfiles /app/crossfiles
 RUN LIBVIPS_PREFIX=/vips bash /app/crossfiles/build-libvips.sh
