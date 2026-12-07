@@ -38,6 +38,8 @@
     "max_wait_ms": 15000,
     "max_hosts": 4096,
     "queue_capacity": 256,
+    "recovery_drain_rate_per_second": 2.5,
+    "recovery_drain_burst": 5,
     "observation_hosts": ["media.misskeyusercontent.com", "opengraph.githubassets.com"],
     "observation_interval_ms": 10000,
     "proactive_state_path": "/var/lib/media-proxy/proactive-state.json",

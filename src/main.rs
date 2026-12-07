@@ -35,12 +35,17 @@ use cache::{CacheKey, CacheResult, ResponseCache};
 
 const HOST_THROTTLE_FALLBACK_COOLDOWN: Duration = Duration::from_secs(5);
 const METRIC_HOST_OTHER: &str = "other";
+const HOST_THROTTLE_DRAIN_MARGIN: Duration = Duration::from_millis(50);
 const HOST_THROTTLE_MAX_COOLDOWN: Duration = Duration::from_secs(60);
 const HOST_THROTTLE_IDLE_TTL: Duration = Duration::from_secs(60 * 60);
 const HOST_THROTTLE_RECOVERY_SUCCESSES: u32 = 3;
 
 fn default_host_throttle_queue_capacity() -> usize {
 	64
+}
+
+fn default_host_throttle_recovery_drain_burst() -> u32 {
+	5
 }
 
 fn default_host_throttle_observation_interval_ms() -> u64 {
@@ -243,6 +248,11 @@ struct HostThrottleConfig {
 	proactive_hosts: HashMap<String, ProactiveHostConfig>,
 	#[serde(default)]
 	proactive_state_path: Option<PathBuf>,
+	/// Pace for releasing requests queued during 429 recovery once it ends; 0 disables pacing.
+	#[serde(default)]
+	recovery_drain_rate_per_second: f64,
+	#[serde(default = "default_host_throttle_recovery_drain_burst")]
+	recovery_drain_burst: u32,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -425,6 +435,8 @@ struct HostThrottleWindow {
 	stale_instead_of_wait: u64,
 	stale_instead_of_reject: u64,
 	stale_instead_of_cooldown: u64,
+	drain_waited: u64,
+	drain_fail_open: u64,
 }
 
 struct RateProbeObservation {
@@ -480,6 +492,10 @@ struct HostThrottleState {
 	recovery_successes: u32,
 	last_seen: Instant,
 	recovering: bool,
+	/// Requests queued during recovery are still being released at the drain pace.
+	draining: bool,
+	drain_tokens: f64,
+	drain_last_refill: Instant,
 	gate: Arc<AsyncMutex<()>>,
 	queue_slots: Arc<Semaphore>,
 	deadline_slots: Arc<Semaphore>,
@@ -541,6 +557,8 @@ struct HostThrottle {
 	max_wait: Duration,
 	max_hosts: usize,
 	queue_capacity: usize,
+	recovery_drain_rate_per_second: f64,
+	recovery_drain_burst: f64,
 	observation_hosts: HashSet<String>,
 	observation_interval: Duration,
 	proactive_hosts: HashMap<String, ProactiveHostConfig>,
@@ -585,6 +603,8 @@ struct HostThrottleObservation {
 	stale_instead_of_wait: u64,
 	stale_instead_of_reject: u64,
 	stale_instead_of_cooldown: u64,
+	drain_waited: u64,
+	drain_fail_open: u64,
 }
 
 impl HostThrottle {
@@ -606,6 +626,16 @@ impl HostThrottle {
 		}
 		if config.observation_interval_ms == 0 {
 			return Err("host_throttle.observation_interval_ms must be greater than 0".to_owned());
+		}
+		if !config.recovery_drain_rate_per_second.is_finite()
+			|| config.recovery_drain_rate_per_second < 0.0
+		{
+			return Err(
+				"host_throttle.recovery_drain_rate_per_second must be 0 or greater".to_owned(),
+			);
+		}
+		if config.recovery_drain_burst == 0 {
+			return Err("host_throttle.recovery_drain_burst must be greater than 0".to_owned());
 		}
 		if config
 			.proactive_state_path
@@ -721,6 +751,8 @@ impl HostThrottle {
 			.observation_hosts
 			.extend(proactive_hosts.keys().cloned());
 		throttle.observation_interval = Duration::from_millis(config.observation_interval_ms);
+		throttle.recovery_drain_rate_per_second = config.recovery_drain_rate_per_second;
+		throttle.recovery_drain_burst = f64::from(config.recovery_drain_burst);
 		throttle.proactive_hosts = proactive_hosts;
 		throttle.proactive_state_path = config.proactive_state_path.clone();
 		throttle.restore_proactive_states();
@@ -858,6 +890,8 @@ impl HostThrottle {
 			max_wait,
 			max_hosts,
 			queue_capacity,
+			recovery_drain_rate_per_second: 0.0,
+			recovery_drain_burst: f64::from(default_host_throttle_recovery_drain_burst()),
 			observation_hosts: HashSet::new(),
 			observation_interval: Duration::from_millis(
 				default_host_throttle_observation_interval_ms(),
@@ -960,12 +994,45 @@ impl HostThrottle {
 				recovery_successes: 0,
 				last_seen: now,
 				recovering: false,
+				draining: false,
+				drain_tokens: 0.0,
+				drain_last_refill: now,
 				gate: Arc::new(AsyncMutex::new(())),
 				queue_slots: Arc::new(Semaphore::new(self.queue_capacity)),
 				deadline_slots: Arc::new(Semaphore::new(1)),
 				deadline_last_send: None,
 				window: HostThrottleWindow::default(),
 			})
+	}
+
+	/// While draining after recovery, a request that cannot be queued in time is sent
+	/// instead of rejected, so pacing never adds failures.
+	async fn drain_fail_open(
+		&self,
+		host: &str,
+		waited: Duration,
+		shadow_decision: Option<ProactiveShadowDecision>,
+	) -> Option<HostThrottlePermit> {
+		let mut states = self.states.lock().await;
+		let state = states.get_mut(host)?;
+		if state.recovering || !state.draining {
+			return None;
+		}
+		state.window.drain_fail_open = state.window.drain_fail_open.saturating_add(1);
+		state.window.sends = state.window.sends.saturating_add(1);
+		state.window.throttled = state.window.throttled.saturating_add(1);
+		state.window.wait_ms = state
+			.window
+			.wait_ms
+			.saturating_add(waited.as_millis() as u64);
+		Some(HostThrottlePermit {
+			waited,
+			throttled: true,
+			shadow_decision,
+			prefer_stale: false,
+			_gate: None,
+			_deadline_slot: None,
+		})
 	}
 
 	fn observation_interval(&self) -> Option<Duration> {
@@ -1625,7 +1692,9 @@ impl HostThrottle {
 				|| window.shadow_wait_ms > 0
 				|| window.stale_instead_of_wait > 0
 				|| window.stale_instead_of_reject > 0
-				|| window.stale_instead_of_cooldown > 0;
+				|| window.stale_instead_of_cooldown > 0
+				|| window.drain_waited > 0
+				|| window.drain_fail_open > 0;
 			if !has_activity {
 				continue;
 			}
@@ -1673,6 +1742,8 @@ impl HostThrottle {
 				stale_instead_of_wait: window.stale_instead_of_wait,
 				stale_instead_of_reject: window.stale_instead_of_reject,
 				stale_instead_of_cooldown: window.stale_instead_of_cooldown,
+				drain_waited: window.drain_waited,
+				drain_fail_open: window.drain_fail_open,
 			});
 		}
 		drop(states);
@@ -1890,7 +1961,13 @@ impl HostThrottle {
 				} else {
 					Duration::ZERO
 				};
-			if state.recovering && stale_available && inherited_shadow_decision.is_none() {
+			if state.draining && state.queue_slots.available_permits() >= self.queue_capacity {
+				state.draining = false;
+			}
+			if (state.recovering || state.draining)
+				&& stale_available
+				&& inherited_shadow_decision.is_none()
+			{
 				// Reactive 429 recovery would queue this request behind the cooldown, so serve
 				// stale instead. A Pass decision reserved a virtual token that is not used.
 				if shadow_decision == Some(ProactiveShadowDecision::Pass) {
@@ -1909,7 +1986,7 @@ impl HostThrottle {
 					_deadline_slot: None,
 				});
 			}
-			if !state.recovering && proactive_wait.is_zero() {
+			if !state.recovering && !state.draining && proactive_wait.is_zero() {
 				state.window.sends = state.window.sends.saturating_add(1);
 				return Ok(HostThrottlePermit {
 					waited: Duration::ZERO,
@@ -1974,6 +2051,12 @@ impl HostThrottle {
 		let _queue_slot = match queue_slots.try_acquire_owned() {
 			Ok(slot) => slot,
 			Err(_) => {
+				if let Some(permit) = self
+					.drain_fail_open(&host, started.elapsed(), shadow_decision)
+					.await
+				{
+					return Ok(permit);
+				}
 				self.record_rejection(&host, Duration::ZERO).await;
 				return Err(HostThrottleRejection {
 					waited: Duration::ZERO,
@@ -1992,6 +2075,9 @@ impl HostThrottle {
 			Ok(guard) => guard,
 			Err(_) => {
 				let waited = started.elapsed();
+				if let Some(permit) = self.drain_fail_open(&host, waited, shadow_decision).await {
+					return Ok(permit);
+				}
 				self.record_rejection(&host, waited).await;
 				return Err(HostThrottleRejection {
 					waited,
@@ -2001,10 +2087,58 @@ impl HostThrottle {
 			}
 		};
 		loop {
-			let sleep_for = {
+			let sleep_for = 'decide: {
 				let mut states = self.states.lock().await;
 				let now = Instant::now();
 				let state = self.state_for_host(&mut states, &host, now);
+				if !state.recovering && state.draining {
+					let refill_seconds = now
+						.saturating_duration_since(state.drain_last_refill)
+						.as_secs_f64();
+					state.drain_tokens = (state.drain_tokens
+						+ refill_seconds * self.recovery_drain_rate_per_second)
+						.min(self.recovery_drain_burst);
+					state.drain_last_refill = now;
+					let waited = started.elapsed();
+					let token_wait = if state.drain_tokens >= 1.0 {
+						Duration::ZERO
+					} else {
+						Duration::from_secs_f64(
+							(1.0 - state.drain_tokens) / self.recovery_drain_rate_per_second,
+						)
+					};
+					// Never turn pacing into a rejection: send once the wait would not fit.
+					let fail_open =
+						token_wait + HOST_THROTTLE_DRAIN_MARGIN > max_wait.saturating_sub(waited);
+					if token_wait.is_zero() || fail_open {
+						if token_wait.is_zero() {
+							state.drain_tokens -= 1.0;
+							state.window.drain_waited = state.window.drain_waited.saturating_add(1);
+						} else {
+							state.window.drain_fail_open =
+								state.window.drain_fail_open.saturating_add(1);
+						}
+						// Only this request is left in the queue.
+						if self.queue_capacity - state.queue_slots.available_permits() <= 1 {
+							state.draining = false;
+						}
+						state.window.sends = state.window.sends.saturating_add(1);
+						state.window.throttled = state.window.throttled.saturating_add(1);
+						state.window.wait_ms = state
+							.window
+							.wait_ms
+							.saturating_add(waited.as_millis() as u64);
+						return Ok(HostThrottlePermit {
+							waited,
+							throttled: true,
+							shadow_decision,
+							prefer_stale: false,
+							_gate: None,
+							_deadline_slot: None,
+						});
+					}
+					break 'decide token_wait;
+				}
 				if !state.recovering {
 					let waited = started.elapsed();
 					state.window.sends = state.window.sends.saturating_add(1);
@@ -2155,6 +2289,14 @@ impl HostThrottle {
 				state.recovering = false;
 				state.rate_per_second = self.max_rate_per_second;
 				state.tokens = self.burst;
+				// Release the queue built up during recovery gradually instead of all at once.
+				if self.recovery_drain_rate_per_second > 0.0
+					&& state.queue_slots.available_permits() < self.queue_capacity
+				{
+					state.draining = true;
+					state.drain_tokens = self.recovery_drain_burst;
+					state.drain_last_refill = now;
+				}
 			}
 		}
 	}
@@ -4001,6 +4143,8 @@ fn main() {
 								stale_instead_of_wait = observation.stale_instead_of_wait,
 								stale_instead_of_reject = observation.stale_instead_of_reject,
 								stale_instead_of_cooldown = observation.stale_instead_of_cooldown,
+								drain_waited = observation.drain_waited,
+								drain_fail_open = observation.drain_fail_open,
 								"host_throttle_window"
 							);
 						}
@@ -8371,6 +8515,8 @@ mod network_policy_tests {
 			observation_interval_ms: 10_000,
 			proactive_hosts: HashMap::from([(host.to_owned(), proactive_host_config())]),
 			proactive_state_path: None,
+			recovery_drain_rate_per_second: 0.0,
+			recovery_drain_burst: default_host_throttle_recovery_drain_burst(),
 		}
 	}
 
@@ -10554,6 +10700,80 @@ mod network_policy_tests {
 			);
 			assert!(started.elapsed() < Duration::from_millis(100));
 			assert!(!deadline_fallback.throttled);
+		});
+	}
+
+	#[test]
+	fn recovery_end_paces_queued_requests_and_fails_open() {
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_time()
+			.build()
+			.unwrap();
+		runtime.block_on(async {
+			let mut config = throttle_config("media.example");
+			config.queue_capacity = 8;
+			config.max_wait_ms = 2_000;
+			config.recovery_drain_rate_per_second = -1.0;
+			assert!(HostThrottle::new(&config).is_err());
+			config.recovery_drain_rate_per_second = 10.0;
+			config.recovery_drain_burst = 0;
+			assert!(HostThrottle::new(&config).is_err());
+			config.recovery_drain_burst = 1;
+			let throttle = HostThrottle::new(&config).unwrap();
+			let target = reqwest::Url::parse("https://reactive.example/image.webp").unwrap();
+			let budget = Duration::from_secs(2);
+			throttle.acquire(&target, budget).await.unwrap();
+
+			// Recovery ends while requests are still queued: draining starts.
+			let held_slots = {
+				let mut states = throttle.states.lock().await;
+				let state = states.get_mut("reactive.example").unwrap();
+				state.recovering = true;
+				state.queue_slots.clone().try_acquire_many_owned(3).unwrap()
+			};
+			for _ in 0..HOST_THROTTLE_RECOVERY_SUCCESSES {
+				throttle
+					.observe_response(
+						&target,
+						reqwest::StatusCode::OK,
+						&reqwest::header::HeaderMap::new(),
+						true,
+					)
+					.await;
+			}
+			assert!(throttle.states.lock().await["reactive.example"].draining);
+
+			// The burst token goes out at once; the next request waits for the drain pace.
+			let first = throttle.acquire(&target, budget).await.unwrap();
+			assert!(first.throttled);
+			let started = Instant::now();
+			throttle.acquire(&target, budget).await.unwrap();
+			assert!(started.elapsed() >= Duration::from_millis(80));
+
+			// A pace slower than the remaining budget sends instead of rejecting.
+			{
+				let mut states = throttle.states.lock().await;
+				let state = states.get_mut("reactive.example").unwrap();
+				state.drain_tokens = -100.0;
+			}
+			let started = Instant::now();
+			assert!(throttle
+				.acquire(&target, Duration::from_millis(200))
+				.await
+				.is_ok());
+			assert!(started.elapsed() < Duration::from_millis(100));
+			{
+				let states = throttle.states.lock().await;
+				let window = &states["reactive.example"].window;
+				assert_eq!(window.drain_waited, 2);
+				assert_eq!(window.drain_fail_open, 1);
+				assert_eq!(window.rejected, 0);
+			}
+
+			// Draining ends once the queue is empty.
+			drop(held_slots);
+			throttle.acquire(&target, budget).await.unwrap();
+			assert!(!throttle.states.lock().await["reactive.example"].draining);
 		});
 	}
 
