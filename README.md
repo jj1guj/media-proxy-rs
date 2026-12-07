@@ -276,7 +276,7 @@ source cache参照結果の`result`は`fresh`、`stale`、`miss`、`error`、書
 
 OTLPが有効な場合、source cacheはfoyerの内部メトリクスも`name="source"`付きで送信します。`foyer_storage_block_engine_block`の`type`は、空きblockの`clean`、書込み中の`writing`、書込み済みの`evictable`、回収中の`reclaiming`です。状態別block数は書込みやreclaimの動作確認に使いますが、有効な画像データ量を表すものではありません。
 
-出力形式の属性 `format` は `jpeg`、`png`、`webp`、`avif`、`other` の5種類です。圧縮率は `media_proxy_output_bytes_total / media_proxy_input_bytes_total`、パススルー率は `media_proxy_passthrough_total / media_proxy_requests_total` で算出します。処理エラーの `category` は `decode`、`encode`、`policy`、`size`、`internal`、fetchエラーは `dns`、`connect`、`timeout`、`reset`、`body`、`throttle`、`other` の固定分類です。流量制御結果の`result`は`passed`、`waited`、`rejected`の3種類で、ホスト名は属性に含めません。
+出力形式の属性 `format` は `jpeg`、`png`、`webp`、`avif`、`other` の5種類です。圧縮率は `media_proxy_output_bytes_total / media_proxy_input_bytes_total`、パススルー率は `media_proxy_passthrough_total / media_proxy_requests_total` で算出します。処理エラーの `category` は `decode`、`encode`、`policy`、`size`、`internal`、fetchエラーは `dns`、`connect`、`timeout`、`reset`、`body`、`throttle`、`other` の固定分類です。流量制御結果の`result`は`passed`、`waited`、`rejected`の3種類です。
 
 | メトリクス                                                            | 種別      | 内容                                 |
 | --------------------------------------------------------------------- | --------- | ------------------------------------ |
@@ -311,6 +311,8 @@ DNSキャッシュ結果の属性 `result` は `hit`、`stale`、`miss` の3種�
 上流429救済結果の属性`result`は`retry_success`、`stale`、`unrescued`の3種類です。
 最終送信枠結果の属性`result`は`acquired`、`initial_timeout`、`429_retry_timeout`、`connect_retry_timeout`の4種類です。
 最終送信枠取得後の上流結果の属性`result`は`response_2xx`、`response_429`、`response_other`、`connect_timeout`、`body_error`、`request_deadline_exceeded`の6種類です。同じ上流送信について複数の結果は記録しません。
+
+`media_proxy_host_throttle_requests_total`、`media_proxy_host_throttle_wait_duration`、`media_proxy_upstream_429_rescue_attempts_total`、`media_proxy_upstream_429_rescue_outcomes_total`、`media_proxy_host_throttle_deadline_fallback_attempts_total`、`media_proxy_host_throttle_deadline_fallback_outcomes_total`には、宛先ホストを表す属性`host`を付けます。`host_throttle.proactive_hosts`または`host_throttle.observation_hosts`に指定したホストだけホスト名を使い、それ以外は`other`にまとめます。
 
 ### ドメイン構造化ログ
 

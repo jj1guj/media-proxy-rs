@@ -34,6 +34,7 @@ mod svg;
 use cache::{CacheKey, CacheResult, ResponseCache};
 
 const HOST_THROTTLE_FALLBACK_COOLDOWN: Duration = Duration::from_secs(5);
+const METRIC_HOST_OTHER: &str = "other";
 const HOST_THROTTLE_MAX_COOLDOWN: Duration = Duration::from_secs(60);
 const HOST_THROTTLE_IDLE_TTL: Duration = Duration::from_secs(60 * 60);
 const HOST_THROTTLE_RECOVERY_SUCCESSES: u32 = 3;
@@ -868,6 +869,16 @@ impl HostThrottle {
 
 	fn host_key(url: &reqwest::Url) -> Option<String> {
 		url.host_str().map(str::to_ascii_lowercase)
+	}
+
+	/// Host label for metrics: only hosts named in the config keep their name,
+	/// so the label set stays bounded.
+	fn metric_host(&self, url: &reqwest::Url) -> String {
+		Self::host_key(url)
+			.filter(|host| {
+				self.proactive_hosts.contains_key(host) || self.observation_hosts.contains(host)
+			})
+			.unwrap_or_else(|| METRIC_HOST_OTHER.to_owned())
 	}
 
 	fn state_for_host<'a>(
@@ -3020,7 +3031,11 @@ impl GlobalStats {
 			}
 		}
 	}
-	fn observe_host_throttle(&self, result: &Result<HostThrottlePermit, HostThrottleRejection>) {
+	fn observe_host_throttle(
+		&self,
+		result: &Result<HostThrottlePermit, HostThrottleRejection>,
+		host: &str,
+	) {
 		if result.as_ref().is_ok_and(|permit| permit.prefer_stale) {
 			return;
 		}
@@ -3043,22 +3058,26 @@ impl GlobalStats {
 		self.throttle_wait_max_ms
 			.fetch_max(wait_ms, Ordering::Relaxed);
 		if let Some(metrics) = &self.otlp {
-			metrics
-				.host_throttle_requests
-				.add(1, &[KeyValue::new("result", outcome)]);
+			let attributes = [
+				KeyValue::new("result", outcome),
+				KeyValue::new("host", host.to_owned()),
+			];
+			metrics.host_throttle_requests.add(1, &attributes);
 			metrics
 				.host_throttle_wait_duration
-				.record(wait.as_secs_f64(), &[KeyValue::new("result", outcome)]);
+				.record(wait.as_secs_f64(), &attributes);
 		}
 	}
-	fn start_upstream_429_rescue(&self) {
+	fn start_upstream_429_rescue(&self, host: &str) {
 		self.upstream_429_rescue_attempts
 			.fetch_add(1, Ordering::Relaxed);
 		if let Some(metrics) = &self.otlp {
-			metrics.upstream_429_rescue_attempts.add(1, &[]);
+			metrics
+				.upstream_429_rescue_attempts
+				.add(1, &[KeyValue::new("host", host.to_owned())]);
 		}
 	}
-	fn complete_upstream_429_rescue(&self, result: &'static str) {
+	fn complete_upstream_429_rescue(&self, result: &'static str, host: &str) {
 		let counter = match result {
 			"retry_success" => &self.upstream_429_retry_saved,
 			"stale" => &self.upstream_429_stale_saved,
@@ -3066,9 +3085,13 @@ impl GlobalStats {
 		};
 		counter.fetch_add(1, Ordering::Relaxed);
 		if let Some(metrics) = &self.otlp {
-			metrics
-				.upstream_429_rescue_outcomes
-				.add(1, &[KeyValue::new("result", result)]);
+			metrics.upstream_429_rescue_outcomes.add(
+				1,
+				&[
+					KeyValue::new("result", result),
+					KeyValue::new("host", host.to_owned()),
+				],
+			);
 		}
 	}
 	fn record_source_cache_request(&self, result: &'static str) {
@@ -3105,6 +3128,7 @@ impl GlobalStats {
 		&self,
 		result: &Result<T, HostThrottleRejection>,
 		context: DeadlineFallbackContext,
+		host: &str,
 	) {
 		self.throttle_deadline_fallback_attempts
 			.fetch_add(1, Ordering::Relaxed);
@@ -3122,10 +3146,13 @@ impl GlobalStats {
 			context.timeout_result()
 		};
 		if let Some(metrics) = &self.otlp {
-			metrics.host_throttle_deadline_fallback_attempts.add(1, &[]);
+			let host = KeyValue::new("host", host.to_owned());
+			metrics
+				.host_throttle_deadline_fallback_attempts
+				.add(1, std::slice::from_ref(&host));
 			metrics
 				.host_throttle_deadline_fallback_outcomes
-				.add(1, &[KeyValue::new("result", outcome)]);
+				.add(1, &[KeyValue::new("result", outcome), host]);
 		}
 	}
 	fn observe_deadline_fallback_terminal(&self, result: &'static str) {
@@ -3269,6 +3296,7 @@ impl GlobalStats {
 struct Upstream429RescueGuard {
 	stats: Arc<GlobalStats>,
 	pending: bool,
+	host: String,
 }
 
 impl Upstream429RescueGuard {
@@ -3276,20 +3304,22 @@ impl Upstream429RescueGuard {
 		Self {
 			stats,
 			pending: false,
+			host: METRIC_HOST_OTHER.to_owned(),
 		}
 	}
 
-	fn start(&mut self) {
+	fn start(&mut self, host: String) {
 		if !self.pending {
 			self.pending = true;
-			self.stats.start_upstream_429_rescue();
+			self.stats.start_upstream_429_rescue(&host);
+			self.host = host;
 		}
 	}
 
 	fn complete(&mut self, result: &'static str) {
 		if self.pending {
 			self.pending = false;
-			self.stats.complete_upstream_429_rescue(result);
+			self.stats.complete_upstream_429_rescue(result, &self.host);
 		}
 	}
 }
@@ -3297,7 +3327,8 @@ impl Upstream429RescueGuard {
 impl Drop for Upstream429RescueGuard {
 	fn drop(&mut self) {
 		if self.pending {
-			self.stats.complete_upstream_429_rescue("unrescued");
+			self.stats
+				.complete_upstream_429_rescue("unrescued", &self.host);
 		}
 	}
 }
@@ -5874,6 +5905,7 @@ async fn get_file_inner(
 	let mut deadline_fallback_response_pending = false;
 	let resp = loop {
 		let mut throttle_permit = if let Some(throttle) = &host_throttle {
+			let metric_host = throttle.metric_host(&current_url);
 			let stale_available =
 				!has_range && (stale_source.is_some() || response_cache.has_stale(&cache_key));
 			let mut result = throttle
@@ -5883,7 +5915,7 @@ async fn get_file_inner(
 					stale_available,
 				)
 				.await;
-			global_stats.observe_host_throttle(&result);
+			global_stats.observe_host_throttle(&result, &metric_host);
 			if let Some(permit) = result.as_ref().ok().filter(|permit| permit.prefer_stale) {
 				let shadow_decision = permit.shadow_decision;
 				if let Some(stale) = response_cache.get_stale(&cache_key) {
@@ -5914,7 +5946,7 @@ async fn get_file_inner(
 						shadow_decision,
 					)
 					.await;
-				global_stats.observe_host_throttle(&result);
+				global_stats.observe_host_throttle(&result, &metric_host);
 			}
 			match result {
 				Ok(permit) => Some(permit),
@@ -5953,7 +5985,7 @@ async fn get_file_inner(
 							rejection.shadow_decision,
 						)
 						.await;
-					global_stats.observe_host_throttle(&recovery);
+					global_stats.observe_host_throttle(&recovery, &metric_host);
 					match recovery {
 						Ok(permit) => Some(permit),
 						Err(final_rejection) => {
@@ -6003,8 +6035,12 @@ async fn get_file_inner(
 									final_rejection.shadow_decision,
 								)
 								.await;
-							global_stats.observe_deadline_fallback(&fallback, fallback_context);
-							global_stats.observe_host_throttle(&fallback);
+							global_stats.observe_deadline_fallback(
+								&fallback,
+								fallback_context,
+								&metric_host,
+							);
+							global_stats.observe_host_throttle(&fallback, &metric_host);
 							match fallback {
 								Ok(permit) => Some(permit),
 								Err(fallback_rejection) => {
@@ -6113,10 +6149,11 @@ async fn get_file_inner(
 					}
 					tokio::time::sleep(Duration::from_millis(config.fetch_retry_delay_ms)).await;
 					if let Some(throttle) = &host_throttle {
+						let metric_host = throttle.metric_host(&current_url);
 						let result = throttle
 							.acquire(&current_url, throttle_wait_budget(&config, request_started))
 							.await;
-						global_stats.observe_host_throttle(&result);
+						global_stats.observe_host_throttle(&result, &metric_host);
 						throttle_permit = match result {
 							Ok(permit) => Some(permit),
 							Err(rejection) => {
@@ -6160,7 +6197,7 @@ async fn get_file_inner(
 										rejection.shadow_decision,
 									)
 									.await;
-								global_stats.observe_host_throttle(&recovery);
+								global_stats.observe_host_throttle(&recovery, &metric_host);
 								match recovery {
 									Ok(permit) => Some(permit),
 									Err(final_rejection) => {
@@ -6199,8 +6236,9 @@ async fn get_file_inner(
 										global_stats.observe_deadline_fallback(
 											&fallback,
 											DeadlineFallbackContext::ConnectRetry,
+											&metric_host,
 										);
-										global_stats.observe_host_throttle(&fallback);
+										global_stats.observe_host_throttle(&fallback, &metric_host);
 										match fallback {
 											Ok(permit) => Some(permit),
 											Err(fallback_rejection) => {
@@ -6413,7 +6451,10 @@ async fn get_file_inner(
 			&& !forward_range
 			&& upstream_429_retries == 0
 		{
-			upstream_429_rescue.start();
+			upstream_429_rescue.start(host_throttle.as_ref().map_or_else(
+				|| METRIC_HOST_OTHER.to_owned(),
+				|throttle| throttle.metric_host(&current_url),
+			));
 			match select_stale_rescue(&response_cache, &cache_key, &mut stale_source) {
 				Some(StaleRescue::Transformed(stale)) => {
 					upstream_429_rescue.complete("stale");
@@ -7886,24 +7927,30 @@ mod metrics_tests {
 			.as_ref()
 			.unwrap()
 			.record_completion(503, true, Duration::from_millis(30));
-		stats.observe_host_throttle(&Ok(HostThrottlePermit {
-			waited: Duration::from_millis(10),
-			throttled: true,
-			shadow_decision: None,
-			prefer_stale: false,
-			_gate: None,
-			_deadline_slot: None,
-		}));
-		stats.observe_host_throttle(&Ok(HostThrottlePermit {
-			waited: Duration::ZERO,
-			throttled: false,
-			shadow_decision: None,
-			prefer_stale: false,
-			_gate: None,
-			_deadline_slot: None,
-		}));
+		stats.observe_host_throttle(
+			&Ok(HostThrottlePermit {
+				waited: Duration::from_millis(10),
+				throttled: true,
+				shadow_decision: None,
+				prefer_stale: false,
+				_gate: None,
+				_deadline_slot: None,
+			}),
+			"media.example",
+		);
+		stats.observe_host_throttle(
+			&Ok(HostThrottlePermit {
+				waited: Duration::ZERO,
+				throttled: false,
+				shadow_decision: None,
+				prefer_stale: false,
+				_gate: None,
+				_deadline_slot: None,
+			}),
+			"media.example",
+		);
 		let mut rescue = Upstream429RescueGuard::new(stats.clone());
-		rescue.start();
+		rescue.start("media.example".to_owned());
 		rescue.complete("retry_success");
 		stats.record_source_cache_request("fresh");
 		stats.record_source_cache_request("miss");
@@ -7912,7 +7959,11 @@ mod metrics_tests {
 		stats.record_source_cache_rescue("dns", true);
 		stats.record_source_cache_rescue("network", false);
 		let deadline_fallback: Result<(), HostThrottleRejection> = Ok(());
-		stats.observe_deadline_fallback(&deadline_fallback, DeadlineFallbackContext::Initial);
+		stats.observe_deadline_fallback(
+			&deadline_fallback,
+			DeadlineFallbackContext::Initial,
+			"media.example",
+		);
 		stats.observe_deadline_fallback_terminal("response_2xx");
 		assert_eq!(stats.throttle_passed.load(Ordering::Relaxed), 1);
 		assert_eq!(stats.throttle_waited.load(Ordering::Relaxed), 1);
@@ -8001,6 +8052,19 @@ mod metrics_tests {
 		] {
 			assert!(names.contains(name), "missing metric: {name}");
 		}
+		let rescue_outcomes = metrics
+			.iter()
+			.find(|metric| metric.name() == "media_proxy_upstream_429_rescue_outcomes_total")
+			.expect("429 rescue outcome counter");
+		let AggregatedMetrics::U64(MetricData::Sum(rescue_outcomes)) = rescue_outcomes.data()
+		else {
+			panic!("429 rescue outcomes should export as a u64 sum");
+		};
+		assert!(rescue_outcomes.data_points().all(|data_point| {
+			data_point.attributes().any(|attribute| {
+				attribute.key.as_str() == "host" && attribute.value.as_str() == "media.example"
+			})
+		}));
 		let request_duration = metrics
 			.iter()
 			.find(|metric| metric.name() == "media_proxy_request_duration")
@@ -8042,17 +8106,17 @@ mod metrics_tests {
 		let stats = Arc::new(GlobalStats::new());
 		{
 			let mut guard = Upstream429RescueGuard::new(stats.clone());
-			guard.start();
+			guard.start("media.example".to_owned());
 			guard.complete("retry_success");
 		}
 		{
 			let mut guard = Upstream429RescueGuard::new(stats.clone());
-			guard.start();
+			guard.start("media.example".to_owned());
 			guard.complete("stale");
 		}
 		{
 			let mut guard = Upstream429RescueGuard::new(stats.clone());
-			guard.start();
+			guard.start("media.example".to_owned());
 		}
 		assert_eq!(
 			stats.upstream_429_rescue_attempts.load(Ordering::Relaxed),
@@ -8067,7 +8131,7 @@ mod metrics_tests {
 	fn deadline_fallback_metrics_distinguish_wait_stages() {
 		let stats = GlobalStats::new();
 		let acquired: Result<(), HostThrottleRejection> = Ok(());
-		stats.observe_deadline_fallback(&acquired, DeadlineFallbackContext::Initial);
+		stats.observe_deadline_fallback(&acquired, DeadlineFallbackContext::Initial, "other");
 		for context in [
 			DeadlineFallbackContext::Initial,
 			DeadlineFallbackContext::Upstream429Retry,
@@ -8078,7 +8142,7 @@ mod metrics_tests {
 				retry_after: Duration::from_secs(1),
 				shadow_decision: None,
 			});
-			stats.observe_deadline_fallback(&rejected, context);
+			stats.observe_deadline_fallback(&rejected, context, "other");
 		}
 
 		assert_eq!(
@@ -8561,6 +8625,17 @@ mod network_policy_tests {
 			proactive.rate_probe_min_samples = samples;
 			assert!(HostThrottle::new(&config).is_err());
 		}
+	}
+
+	#[test]
+	fn metric_host_keeps_only_configured_hosts() {
+		let mut config = throttle_config("media.example");
+		config.observation_hosts = vec!["observed.example".to_owned()];
+		let throttle = HostThrottle::new(&config).unwrap();
+		let label = |url: &str| throttle.metric_host(&reqwest::Url::parse(url).unwrap());
+		assert_eq!(label("https://Media.Example/a.webp"), "media.example");
+		assert_eq!(label("https://observed.example/a.webp"), "observed.example");
+		assert_eq!(label("https://unlisted.example/a.webp"), METRIC_HOST_OTHER);
 	}
 
 	#[test]
