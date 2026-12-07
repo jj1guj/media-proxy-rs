@@ -23,6 +23,7 @@ use tokio_stream::StreamExt;
 mod avif_seq;
 mod browsersafe;
 mod cache;
+mod connect_breaker;
 mod image_test;
 mod img;
 mod mixtrics_otel;
@@ -2482,6 +2483,7 @@ struct OtlpMetrics {
 	host_throttle_requests: Counter<u64>,
 	host_throttle_wait_duration: Histogram<f64>,
 	fetch_retry_attempts: Counter<u64>,
+	connect_breaker_events: Counter<u64>,
 	fetch_retry_successes: Counter<u64>,
 	upstream_429_rescue_attempts: Counter<u64>,
 	upstream_429_rescue_outcomes: Counter<u64>,
@@ -2596,6 +2598,9 @@ impl OtlpMetrics {
 			),
 			fetch_retry_attempts: meter
 				.u64_counter("media_proxy_fetch_retry_attempts_total")
+				.build(),
+			connect_breaker_events: meter
+				.u64_counter("media_proxy_connect_breaker_events_total")
 				.build(),
 			fetch_retry_successes: meter
 				.u64_counter("media_proxy_fetch_retry_successes_total")
@@ -2965,6 +2970,7 @@ fn fetch_error_category(detail: &str) -> &'static str {
 		"reset" => "reset",
 		"body" => "body",
 		"throttle" => "throttle",
+		"breaker" => "breaker",
 		_ => "other",
 	}
 }
@@ -2985,6 +2991,7 @@ struct GlobalStats {
 	ferr_body: AtomicU64,
 	ferr_throttle: AtomicU64,
 	ferr_other: AtomicU64,
+	ferr_breaker: AtomicU64,
 	throttle_passed: AtomicU64,
 	throttle_waited: AtomicU64,
 	throttle_rejected: AtomicU64,
@@ -3065,6 +3072,7 @@ impl GlobalStats {
 			ferr_body: AtomicU64::new(0),
 			ferr_throttle: AtomicU64::new(0),
 			ferr_other: AtomicU64::new(0),
+			ferr_breaker: AtomicU64::new(0),
 			throttle_passed: AtomicU64::new(0),
 			throttle_waited: AtomicU64::new(0),
 			throttle_rejected: AtomicU64::new(0),
@@ -3145,7 +3153,7 @@ impl GlobalStats {
 		)
 	}
 	/// fetch_err カウンタをリセットし値を返す。
-	fn swap_reset_ferr(&self) -> (u64, u64, u64, u64, u64, u64, u64) {
+	fn swap_reset_ferr(&self) -> (u64, u64, u64, u64, u64, u64, u64, u64) {
 		(
 			self.ferr_connect.swap(0, Ordering::Relaxed),
 			self.ferr_timeout.swap(0, Ordering::Relaxed),
@@ -3154,6 +3162,7 @@ impl GlobalStats {
 			self.ferr_body.swap(0, Ordering::Relaxed),
 			self.ferr_throttle.swap(0, Ordering::Relaxed),
 			self.ferr_other.swap(0, Ordering::Relaxed),
+			self.ferr_breaker.swap(0, Ordering::Relaxed),
 		)
 	}
 	/// retry カウンタをリセットし値を返す。
@@ -3190,6 +3199,9 @@ impl GlobalStats {
 			}
 			"throttle" => {
 				self.ferr_throttle.fetch_add(1, Ordering::Relaxed);
+			}
+			"breaker" => {
+				self.ferr_breaker.fetch_add(1, Ordering::Relaxed);
 			}
 			_ => {
 				self.ferr_other.fetch_add(1, Ordering::Relaxed);
@@ -3231,6 +3243,13 @@ impl GlobalStats {
 			metrics
 				.host_throttle_wait_duration
 				.record(wait.as_secs_f64(), &attributes);
+		}
+	}
+	fn observe_connect_breaker(&self, event: &'static str) {
+		if let Some(metrics) = &self.otlp {
+			metrics
+				.connect_breaker_events
+				.add(1, &[KeyValue::new("event", event)]);
 		}
 	}
 	fn start_upstream_429_rescue(&self, host: &str) {
@@ -3513,6 +3532,7 @@ type AppState = (
 	Option<Arc<HostThrottle>>,
 	Arc<cache::NegativeCache>,
 	Option<Arc<source_cache::SourceCache>>,
+	Option<Arc<connect_breaker::ConnectBreaker>>,
 );
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -3599,6 +3619,9 @@ pub struct ConfigFile {
 	/// 特定ホストへの要求を平滑化し、429後はRetry-Afterまで送信を止める。
 	#[serde(default)]
 	host_throttle: Option<HostThrottleConfig>,
+	/// 接続できない上流ホストへの要求を一定時間即時失敗させる。省略時は無効。
+	#[serde(default)]
+	connect_breaker: Option<connect_breaker::ConnectBreakerConfig>,
 	/// stale-if-error の保持上限(秒、既定86400=24時間)。
 	/// TTL切れ後もこの期間はstaleとして保持し、フェッチ失敗時に返す。0で無効。
 	#[serde(default = "default_cache_stale_max_secs")]
@@ -3872,6 +3895,7 @@ fn main() {
 			connect_timeout_ms:default_connect_timeout_ms(),
 			fetch_retry_delay_ms:default_fetch_retry_delay_ms(),
 			host_throttle:None,
+			connect_breaker:None,
 			cache_stale_max_secs:default_cache_stale_max_secs(),
 			enable_source_cache:false,
 			source_cache_path:default_source_cache_path(),
@@ -4079,6 +4103,18 @@ fn main() {
 			std::process::exit(1);
 		}
 	};
+	let connect_breaker = match config
+		.connect_breaker
+		.as_ref()
+		.map(connect_breaker::ConnectBreaker::new)
+		.transpose()
+	{
+		Ok(breaker) => breaker.map(Arc::new),
+		Err(error) => {
+			tracing::error!(%error, "設定エラー(connect_breaker)");
+			std::process::exit(1);
+		}
+	};
 	let arg_tup = (
 		client,
 		config,
@@ -4094,6 +4130,7 @@ fn main() {
 		host_throttle,
 		negative_cache,
 		source_cache,
+		connect_breaker,
 	);
 	let source_cache_for_shutdown = arg_tup.13.clone();
 	let host_throttle_for_shutdown = arg_tup.11.clone();
@@ -4199,6 +4236,7 @@ fn main() {
 			let buf_sem = arg_tup.9.clone();
 			let resp_cache = arg_tup.7.clone();
 			let negative_cache = arg_tup.12.clone();
+			let connect_breaker = arg_tup.14.clone();
 			let dns = arg_tup.6.clone();
 			let max_encode = max_concurrent_encode;
 			let max_dl = arg_tup.1.max_concurrent_downloads;
@@ -4211,7 +4249,7 @@ fn main() {
 					let (reqs, errs, hits, misses) = stats.swap_reset();
 					let cache_evicted_reaccesses =
 						stats.cache_evicted_reaccesses.swap(0, Ordering::Relaxed);
-					let (fc, ft, fd, fr, fb, fth, fo) = stats.swap_reset_ferr();
+					let (fc, ft, fd, fr, fb, fth, fo, fbr) = stats.swap_reset_ferr();
 					let (retry_att, retry_sav) = stats.swap_reset_retry();
 					let upstream_429_rescue_attempts = stats
 						.upstream_429_rescue_attempts
@@ -4342,6 +4380,10 @@ fn main() {
 						ferr_body = fb,
 						ferr_throttle = fth,
 						ferr_other = fo,
+						ferr_breaker = fbr,
+						connect_breaker_open_hosts = connect_breaker
+							.as_ref()
+							.map_or(0, |breaker| breaker.open_hosts() as u64),
 						throttle_passed,
 						throttle_waited,
 						throttle_rejected,
@@ -5326,6 +5368,35 @@ impl ReqSummary {
 }
 /// reqwest::Error を分類し、`"category:detail"` 形式の文字列を返す。
 /// カテゴリ: connect / timeout / dns / reset / body / other
+fn record_connect_success(
+	breaker: &Option<Arc<connect_breaker::ConnectBreaker>>,
+	host: &Option<String>,
+) {
+	if let (Some(breaker), Some(host)) = (breaker, host) {
+		breaker.record_success(host);
+	}
+}
+
+/// Records a connection-phase failure and returns whether the breaker is now open.
+fn record_connect_failure(
+	breaker: &Option<Arc<connect_breaker::ConnectBreaker>>,
+	host: &Option<String>,
+	stats: &GlobalStats,
+) -> bool {
+	let (Some(breaker), Some(host)) = (breaker, host) else {
+		return false;
+	};
+	match breaker.record_failure(host) {
+		connect_breaker::FailureOutcome::Counted => false,
+		connect_breaker::FailureOutcome::AlreadyOpen => true,
+		connect_breaker::FailureOutcome::Opened(period) => {
+			tracing::warn!(host, open_secs = period.as_secs(), "connect breaker opened");
+			stats.observe_connect_breaker("opened");
+			true
+		}
+	}
+}
+
 fn classify_reqwest_error(e: &reqwest::Error) -> String {
 	// io::Error を source チェーンから探す
 	let io_kind = {
@@ -5672,6 +5743,7 @@ async fn get_file_inner(
 		host_throttle,
 		negative_cache,
 		source_cache,
+		connect_breaker,
 	): AppState,
 	axum::extract::Query(q): axum::extract::Query<RequestParams>,
 ) -> Result<(axum::http::StatusCode, HeaderMap, axum::body::Body), axum::response::Response> {
@@ -6072,6 +6144,68 @@ async fn get_file_inner(
 	let mut upstream_429_retry_succeeded = false;
 	let mut deadline_fallback_response_pending = false;
 	let resp = loop {
+		let breaker_host = connect_breaker
+			.as_ref()
+			.and(current_url.host_str())
+			.map(str::to_ascii_lowercase);
+		if let (Some(breaker), Some(host)) = (&connect_breaker, &breaker_host) {
+			match breaker.check(host) {
+				connect_breaker::BreakerDecision::Allow => {}
+				connect_breaker::BreakerDecision::Probe => {
+					global_stats.observe_connect_breaker("probe");
+				}
+				connect_breaker::BreakerDecision::Open(retry_after) => {
+					// The host has not accepted connections recently: fail now instead of
+					// waiting for the connect timeout.
+					global_stats.observe_connect_breaker("blocked");
+					if let Ok(mut t) = timings.lock() {
+						t.fetch_err = Some("breaker:open".to_owned());
+					}
+					headers.append("X-Proxy-Error", "UpstreamUnavailable".parse().unwrap());
+					if !has_range {
+						if let Some(stale) = response_cache.get_stale(&cache_key) {
+							let resp = build_stale_response(&stale, &config, &timings);
+							if let Ok(t) = timings.lock() {
+								emit_summary(&config, &summary, &t, 200, true, None, &global_stats);
+							}
+							return Err(resp);
+						}
+						if let Some(entry) = stale_source.take() {
+							return transform_source_entry(
+								&source_transform_context,
+								entry,
+								&response_cache,
+								&cache_key,
+								&mut flight_guard,
+								&summary,
+								Some("network"),
+							)
+							.await;
+						}
+					}
+					let is_fallback = q.fallback.is_some();
+					if let Ok(t) = timings.lock() {
+						emit_summary(
+							&config,
+							&summary,
+							&t,
+							if is_fallback { 200 } else { 400 },
+							true,
+							Some("breaker:open"),
+							&global_stats,
+						);
+					}
+					headers.append("Cache-Control", "no-store".parse().unwrap());
+					headers.append("Retry-After", response_retry_after(retry_after));
+					if is_fallback {
+						headers.append("Content-Type", "image/png".parse().unwrap());
+						return Err((axum::http::StatusCode::OK, headers, (*dummy_img).clone())
+							.into_response());
+					}
+					return Err((axum::http::StatusCode::BAD_REQUEST, headers).into_response());
+				}
+			}
+		}
 		let mut throttle_permit = if let Some(throttle) = &host_throttle {
 			let metric_host = throttle.metric_host(&current_url);
 			let stale_available =
@@ -6285,6 +6419,7 @@ async fn get_file_inner(
 		}
 		let resp = match build_req().send().await {
 			Ok(resp) => {
+				record_connect_success(&connect_breaker, &breaker_host);
 				if let Ok(mut t) = timings.lock() {
 					t.ttfb = send_start.elapsed().saturating_sub(throttle_wait_total);
 				}
@@ -6306,11 +6441,17 @@ async fn get_file_inner(
 				drop(throttle_permit.take());
 				let first_err = classify_reqwest_error(&e);
 				let is_connect_phase = e.is_connect() || e.is_timeout();
+				// 接続できないホストと判定された場合は再試行しない
+				let breaker_open = is_connect_phase
+					&& record_connect_failure(&connect_breaker, &breaker_host, &global_stats);
 				// 接続段階の失敗かつRangeリクエスト以外かつ残り時間がある場合のみ1回リトライ
 				let remaining_ms = config
 					.timeout
 					.saturating_sub(send_start.elapsed().as_millis() as u64);
-				if is_connect_phase && !has_range && remaining_ms > config.fetch_retry_delay_ms {
+				if is_connect_phase
+					&& !breaker_open
+					&& !has_range && remaining_ms > config.fetch_retry_delay_ms
+				{
 					global_stats.retry_attempts.fetch_add(1, Ordering::Relaxed);
 					if let Some(metrics) = &global_stats.otlp {
 						metrics.fetch_retry_attempts.add(1, &[]);
@@ -6462,6 +6603,7 @@ async fn get_file_inner(
 					}
 					match build_req().send().await {
 						Ok(resp) => {
+							record_connect_success(&connect_breaker, &breaker_host);
 							if let Ok(mut t) = timings.lock() {
 								t.ttfb = send_start.elapsed().saturating_sub(throttle_wait_total);
 								t.retried = true;
@@ -6470,6 +6612,13 @@ async fn get_file_inner(
 							resp
 						}
 						Err(e2) => {
+							if e2.is_connect() || e2.is_timeout() {
+								record_connect_failure(
+									&connect_breaker,
+									&breaker_host,
+									&global_stats,
+								);
+							}
 							if throttle_permit
 								.as_ref()
 								.is_some_and(HostThrottlePermit::is_deadline_fallback)
@@ -8120,6 +8269,7 @@ mod metrics_tests {
 		let mut rescue = Upstream429RescueGuard::new(stats.clone());
 		rescue.start("media.example".to_owned());
 		rescue.complete("retry_success");
+		stats.observe_connect_breaker("blocked");
 		stats.record_source_cache_request("fresh");
 		stats.record_source_cache_request("miss");
 		stats.record_source_cache_write(true);
@@ -8201,6 +8351,7 @@ mod metrics_tests {
 			"media_proxy_host_throttle_wait_duration",
 			"media_proxy_fetch_retry_attempts_total",
 			"media_proxy_fetch_retry_successes_total",
+			"media_proxy_connect_breaker_events_total",
 			"media_proxy_upstream_429_rescue_attempts_total",
 			"media_proxy_upstream_429_rescue_outcomes_total",
 			"media_proxy_host_throttle_deadline_fallback_attempts_total",
@@ -10979,6 +11130,7 @@ mod network_policy_tests {
 			connect_timeout_ms: default_connect_timeout_ms(),
 			fetch_retry_delay_ms: default_fetch_retry_delay_ms(),
 			host_throttle: None,
+			connect_breaker: None,
 			cache_stale_max_secs: default_cache_stale_max_secs(),
 			enable_source_cache: false,
 			source_cache_path: default_source_cache_path(),

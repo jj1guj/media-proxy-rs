@@ -3470,6 +3470,75 @@
           "version": ""
         }
       }
+    },
+    "panel-39": {
+      "kind": "Panel",
+      "spec": {
+        "data": {
+          "kind": "QueryGroup",
+          "spec": {
+            "queries": [
+              {
+                "kind": "PanelQuery",
+                "spec": {
+                  "hidden": false,
+                  "query": {
+                    "datasource": {
+                      "name": "$prometheus"
+                    },
+                    "group": "prometheus",
+                    "kind": "DataQuery",
+                    "spec": {
+                      "editorMode": "code",
+                      "expr": "sum by (event) (rate(media_proxy_connect_breaker_events_total[5m])) or label_replace(vector(0), \"event\", \"opened\", \"\", \"\") or label_replace(vector(0), \"event\", \"probe\", \"\", \"\") or label_replace(vector(0), \"event\", \"blocked\", \"\", \"\")",
+                      "legendFormat": "{{event}}",
+                      "range": true
+                    },
+                    "version": "v0"
+                  },
+                  "refId": "A"
+                }
+              }
+            ],
+            "queryOptions": {},
+            "transformations": []
+          }
+        },
+        "description": "Per-second rate of connect breaker events: opened (a host stopped accepting connections), probe (one request checks whether the host is back), blocked (failed immediately without connecting).",
+        "id": 39,
+        "links": [],
+        "title": "Connect breaker events",
+        "vizConfig": {
+          "group": "timeseries",
+          "kind": "VizConfig",
+          "spec": {
+            "fieldConfig": {
+              "defaults": {
+                "color": {
+                  "mode": "palette-classic"
+                },
+                "unit": "reqps"
+              },
+              "overrides": []
+            },
+            "options": {
+              "legend": {
+                "calcs": [
+                  "lastNotNull"
+                ],
+                "displayMode": "table",
+                "placement": "bottom",
+                "showLegend": true
+              },
+              "tooltip": {
+                "mode": "multi",
+                "sort": "desc"
+              }
+            }
+          },
+          "version": ""
+        }
+      }
     }
   },
   "layout": {
@@ -3969,6 +4038,19 @@
                       "width": 12,
                       "x": 12,
                       "y": 30
+                    }
+                  },
+                  {
+                    "kind": "GridLayoutItem",
+                    "spec": {
+                      "element": {
+                        "kind": "ElementReference",
+                        "name": "panel-39"
+                      },
+                      "height": 10,
+                      "width": 12,
+                      "x": 0,
+                      "y": 40
                     }
                   }
                 ]

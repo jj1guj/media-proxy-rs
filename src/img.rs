@@ -1890,6 +1890,7 @@ mod tests {
 				connect_timeout_ms: default_connect_timeout_ms(),
 				fetch_retry_delay_ms: default_fetch_retry_delay_ms(),
 				host_throttle: None,
+				connect_breaker: None,
 				cache_stale_max_secs: default_cache_stale_max_secs(),
 				enable_source_cache: false,
 				source_cache_path: default_source_cache_path(),

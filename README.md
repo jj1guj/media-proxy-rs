@@ -158,6 +158,8 @@ amd64ではデフォルトでx86-64-v3向けにビルドしますが、x86-64-v3
 
 source cacheは要求元URLをキーに200レスポンスの本文を保存します。fresh hitもクライアントへ直接返さず、通常と同じ画像変換処理を通します。DNS・接続・本文読込みの失敗、429、5xxでは、変換後stale cacheを優先し、利用できない場合だけsource staleを再変換します。Rangeリクエストは対象外です。同じ`source_cache_path`を複数processまたは複数replicaから共有しないでください。
 
+`connect_breaker`を設定すると、接続できなくなった上流ホストへの要求を一定時間すぐに失敗させます。同じホストへの接続段階の失敗（接続エラー、または応答前のタイムアウト）が`failure_threshold`回（既定3）続くと、`open_secs`秒（既定60）の間はそのホストへ接続せず、staleがあればstaleを、なければ`X-Proxy-Error: UpstreamUnavailable`と`Retry-After`付きで接続失敗時と同じ応答を返します。遮断中は接続失敗後の再試行も行いません。期間が過ぎると1件だけ接続を試し、何らかのHTTP応答があれば通常に戻します。失敗した場合は期間を倍にして`max_open_secs`（既定600）まで延ばします。`max_hosts`（既定4096）は保持するホスト数の上限です。省略時は無効です。遮断で即失敗した要求はfetchエラー分類`breaker`として集計し、`media_proxy_connect_breaker_events_total`の`event`は`opened`・`probe`・`blocked`の3種類です。`periodic_stats`の`connect_breaker_open_hosts`は遮断中のホスト数です。
+
 `host_throttle`を設定した場合、通常時の送信は制限せず、429を返したホストだけサーキットブレーカーの対象にします。`requests_per_second`と`burst`は回復中の送信レートとバースト上限です。`max_wait_ms`はFIFOキューで待機できる通常の上限で、5秒・10秒のクールダウンをジッター込みで待てる`15000`を推奨します。`max_hosts`は保持するホスト状態数、`queue_capacity`はホストごとの最大待機数です。`queue_capacity`を省略した場合は64です。新しいクールダウンを開始する429ごとにレートを半減（下限0.25件/秒）しますが、同じクールダウン中に到着した並行429は重複カウントしません。有効な`Retry-After`があればその期間は送信を停止し、0秒または期限切れの場合は5〜60秒の指数バックオフとジッターを使用します。クールダウン開始ログには上流の`Retry-After`、`RateLimit`、`X-RateLimit`、CDN識別ヘッダーも記録します。クールダウン終了後は送信を直列化し、3件連続で成功すると通常状態へ復帰します。
 
 `recovery_drain_rate_per_second`を0より大きくすると、通常状態へ復帰した時点でキューに残っていたリクエストを一斉に送らず、この速さ（`recovery_drain_burst`件までのバースト）で順に送ります。キューが空になるまでは新しく来たリクエストも同じ順番に並びます。待機上限までに順番が来ない場合やキューが満杯の場合は、拒否せずにそのまま送信します。省略時の0では従来どおり一斉に送ります。`recovery_drain_burst`の既定値は5です。`host_throttle_window`の`drain_waited`はこのペースで送った件数、`drain_fail_open`は待ちきれずにそのまま送った件数です。
@@ -280,7 +282,7 @@ source cache参照結果の`result`は`fresh`、`stale`、`miss`、`error`、書
 
 OTLPが有効な場合、source cacheはfoyerの内部メトリクスも`name="source"`付きで送信します。`foyer_storage_block_engine_block`の`type`は、空きblockの`clean`、書込み中の`writing`、書込み済みの`evictable`、回収中の`reclaiming`です。状態別block数は書込みやreclaimの動作確認に使いますが、有効な画像データ量を表すものではありません。
 
-出力形式の属性 `format` は `jpeg`、`png`、`webp`、`avif`、`other` の5種類です。圧縮率は `media_proxy_output_bytes_total / media_proxy_input_bytes_total`、パススルー率は `media_proxy_passthrough_total / media_proxy_requests_total` で算出します。処理エラーの `category` は `decode`、`encode`、`policy`、`size`、`internal`、fetchエラーは `dns`、`connect`、`timeout`、`reset`、`body`、`throttle`、`other` の固定分類です。流量制御結果の`result`は`passed`、`waited`、`rejected`の3種類です。
+出力形式の属性 `format` は `jpeg`、`png`、`webp`、`avif`、`other` の5種類です。圧縮率は `media_proxy_output_bytes_total / media_proxy_input_bytes_total`、パススルー率は `media_proxy_passthrough_total / media_proxy_requests_total` で算出します。処理エラーの `category` は `decode`、`encode`、`policy`、`size`、`internal`、fetchエラーは `dns`、`connect`、`timeout`、`reset`、`body`、`throttle`、`breaker`、`other` の固定分類です。流量制御結果の`result`は`passed`、`waited`、`rejected`の3種類です。
 
 | メトリクス                                                            | 種別      | 内容                                 |
 | --------------------------------------------------------------------- | --------- | ------------------------------------ |
@@ -294,6 +296,7 @@ OTLPが有効な場合、source cacheはfoyerの内部メトリクスも`name="s
 | `media_proxy_host_throttle_wait_duration`                             | Histogram | 流量制御の待機時間                   |
 | `media_proxy_fetch_retry_attempts_total`                              | Counter   | fetchリトライ累積数                  |
 | `media_proxy_fetch_retry_successes_total`                             | Counter   | fetchリトライ成功累積数              |
+| `media_proxy_connect_breaker_events_total`                            | Counter   | 接続ブレーカーのイベント別累積数     |
 | `media_proxy_upstream_429_rescue_attempts_total`                      | Counter   | 上流429救済試行累積数                |
 | `media_proxy_upstream_429_rescue_outcomes_total`                      | Counter   | 上流429救済結果別累積数              |
 | `media_proxy_host_throttle_deadline_fallback_attempts_total`          | Counter   | 期限直前の最終送信枠試行累積数       |

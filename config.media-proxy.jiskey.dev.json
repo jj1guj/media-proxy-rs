@@ -32,6 +32,11 @@
   "inflight_buffer_budget_bytes": 536870912,
   "connect_timeout_ms": 10000,
   "fetch_retry_delay_ms": 500,
+  "connect_breaker": {
+    "failure_threshold": 3,
+    "open_secs": 60,
+    "max_open_secs": 600
+  },
   "host_throttle": {
     "requests_per_second": 8.0,
     "burst": 16,
