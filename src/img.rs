@@ -1965,4 +1965,47 @@ mod tests {
 			err
 		);
 	}
+
+	/// 指定した表示時間(ms)のフレーム列を`encode_anim`に通し、出力WebPの各ANMF durationを返す。
+	/// 隣接フレームが同一だとlibwebpに統合されるため、フレームごとに色を変える。
+	fn encode_anim_durations(delays: &[u32]) -> Vec<u32> {
+		let frames: Vec<_> = delays
+			.iter()
+			.enumerate()
+			.map(|(i, &d)| {
+				let c = (i as u8).wrapping_mul(80);
+				let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([c, 255 - c, 0, 255]));
+				Ok(image::Frame::from_parts(
+					img,
+					0,
+					0,
+					image::Delay::from_saturating_duration(std::time::Duration::from_millis(
+						d as u64,
+					)),
+				))
+			})
+			.collect();
+		let frames = image::Frames::new(Box::new(frames.into_iter()));
+		let ctx = test_request_context(1_000_000);
+		let resp = ctx.encode_anim(frames, 0);
+		assert_eq!(resp.status(), axum::http::StatusCode::OK);
+		let body = tokio::runtime::Builder::new_current_thread()
+			.build()
+			.unwrap()
+			.block_on(axum::body::to_bytes(resp.into_body(), usize::MAX))
+			.unwrap();
+		anmf_durations(&body)
+	}
+	#[test]
+	fn encode_anim_keeps_per_frame_durations() {
+		// 開始時刻と終了時刻の取り違えなど、encode_anim内のタイムスタンプ計算の回帰を検出する。
+		let delays = [100, 800, 700];
+		assert_eq!(encode_anim_durations(&delays), delays);
+	}
+	#[test]
+	fn encode_anim_keeps_zero_last_frame_duration() {
+		// 最終フレームの表示時間が0msでも平均尺で上書きされずに0msのまま出力される。
+		let delays = [100, 800, 0];
+		assert_eq!(encode_anim_durations(&delays), delays);
+	}
 }
