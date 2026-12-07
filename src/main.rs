@@ -424,6 +424,7 @@ struct HostThrottleWindow {
 	shadow_rejected_429: u64,
 	stale_instead_of_wait: u64,
 	stale_instead_of_reject: u64,
+	stale_instead_of_cooldown: u64,
 }
 
 struct RateProbeObservation {
@@ -583,6 +584,7 @@ struct HostThrottleObservation {
 	shadow_rejected_429: u64,
 	stale_instead_of_wait: u64,
 	stale_instead_of_reject: u64,
+	stale_instead_of_cooldown: u64,
 }
 
 impl HostThrottle {
@@ -1622,7 +1624,8 @@ impl HostThrottle {
 				|| window.shadow_rejected > 0
 				|| window.shadow_wait_ms > 0
 				|| window.stale_instead_of_wait > 0
-				|| window.stale_instead_of_reject > 0;
+				|| window.stale_instead_of_reject > 0
+				|| window.stale_instead_of_cooldown > 0;
 			if !has_activity {
 				continue;
 			}
@@ -1669,6 +1672,7 @@ impl HostThrottle {
 				shadow_rejected_429: window.shadow_rejected_429,
 				stale_instead_of_wait: window.stale_instead_of_wait,
 				stale_instead_of_reject: window.stale_instead_of_reject,
+				stale_instead_of_cooldown: window.stale_instead_of_cooldown,
 			});
 		}
 		drop(states);
@@ -1886,6 +1890,25 @@ impl HostThrottle {
 				} else {
 					Duration::ZERO
 				};
+			if state.recovering && stale_available && inherited_shadow_decision.is_none() {
+				// Reactive 429 recovery would queue this request behind the cooldown, so serve
+				// stale instead. A Pass decision reserved a virtual token that is not used.
+				if shadow_decision == Some(ProactiveShadowDecision::Pass) {
+					if let Some(shadow) = state.proactive_shadow.as_mut() {
+						shadow.tokens += 1.0;
+					}
+				}
+				state.window.stale_instead_of_cooldown =
+					state.window.stale_instead_of_cooldown.saturating_add(1);
+				return Ok(HostThrottlePermit {
+					waited: Duration::ZERO,
+					throttled: false,
+					shadow_decision,
+					prefer_stale: true,
+					_gate: None,
+					_deadline_slot: None,
+				});
+			}
 			if !state.recovering && proactive_wait.is_zero() {
 				state.window.sends = state.window.sends.saturating_add(1);
 				return Ok(HostThrottlePermit {
@@ -3977,6 +4000,7 @@ fn main() {
 								shadow_tokens = observation.shadow_tokens,
 								stale_instead_of_wait = observation.stale_instead_of_wait,
 								stale_instead_of_reject = observation.stale_instead_of_reject,
+								stale_instead_of_cooldown = observation.stale_instead_of_cooldown,
 								"host_throttle_window"
 							);
 						}
@@ -10530,6 +10554,47 @@ mod network_policy_tests {
 			);
 			assert!(started.elapsed() < Duration::from_millis(100));
 			assert!(!deadline_fallback.throttled);
+		});
+	}
+
+	#[test]
+	fn reactive_cooldown_prefers_stale_for_any_host() {
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_time()
+			.build()
+			.unwrap();
+		runtime.block_on(async {
+			let throttle = HostThrottle::new(&throttle_config("media.example")).unwrap();
+			let target = reqwest::Url::parse("https://reactive.example/image.webp").unwrap();
+			let budget = Duration::from_secs(1);
+			throttle
+				.observe_response_with_shadow(
+					&target,
+					reqwest::StatusCode::TOO_MANY_REQUESTS,
+					&reqwest::header::HeaderMap::new(),
+					false,
+					None,
+				)
+				.await;
+
+			let started = Instant::now();
+			let stale = throttle
+				.acquire_preferring_stale(&target, budget, true)
+				.await
+				.unwrap();
+			assert!(stale.prefer_stale);
+			assert!(started.elapsed() < Duration::from_millis(50));
+
+			// Without stale the request still waits for the cooldown, which exceeds the budget.
+			assert!(throttle
+				.acquire_preferring_stale(&target, budget, false)
+				.await
+				.is_err());
+
+			let states = throttle.states.lock().await;
+			let window = &states["reactive.example"].window;
+			assert_eq!(window.stale_instead_of_cooldown, 1);
+			assert_eq!(window.sends, 0);
 		});
 	}
 
