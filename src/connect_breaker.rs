@@ -56,6 +56,15 @@ pub enum BreakerDecision {
 	Open(Duration),
 }
 
+/// The breaker for a host closed because a request got an HTTP response.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Closed {
+	/// How long the host was blocked, from the first opening until now.
+	pub blocked_for: Duration,
+	/// How many times the breaker opened before the host came back.
+	pub open_count: u32,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum FailureOutcome {
 	/// Counted, still below the threshold.
@@ -71,6 +80,8 @@ struct HostState {
 	/// Number of times the breaker opened in a row without a success in between.
 	open_count: u32,
 	open_until: Option<Instant>,
+	/// When the breaker first opened in the current run of openings.
+	opened_at: Option<Instant>,
 	/// When the current probe started; failures outside a probe do not reopen.
 	probe_started: Option<Instant>,
 	last_seen: Instant,
@@ -110,9 +121,19 @@ impl ConnectBreaker {
 		self.check_at(host, Instant::now())
 	}
 
-	pub fn record_success(&self, host: &str) {
+	/// Records that the host answered. Returns how the breaker closed if it was open.
+	pub fn record_success(&self, host: &str) -> Option<Closed> {
+		self.record_success_at(host, Instant::now())
+	}
+
+	fn record_success_at(&self, host: &str, now: Instant) -> Option<Closed> {
 		let mut hosts = self.hosts.lock().unwrap();
-		hosts.remove(host);
+		let state = hosts.remove(host)?;
+		let opened_at = state.opened_at?;
+		Some(Closed {
+			blocked_for: now.saturating_duration_since(opened_at),
+			open_count: state.open_count,
+		})
 	}
 
 	pub fn record_failure(&self, host: &str) -> FailureOutcome {
@@ -153,6 +174,7 @@ impl ConnectBreaker {
 			consecutive_failures: 0,
 			open_count: 0,
 			open_until: None,
+			opened_at: None,
 			probe_started: None,
 			last_seen: now,
 		});
@@ -174,6 +196,7 @@ impl ConnectBreaker {
 			.min(self.max_open);
 		state.open_count = state.open_count.saturating_add(1);
 		state.open_until = Some(now + period);
+		state.opened_at.get_or_insert(now);
 		FailureOutcome::Opened(period)
 	}
 
@@ -279,7 +302,16 @@ mod tests {
 			breaker.check_at("dead.example", after),
 			BreakerDecision::Probe
 		);
-		breaker.record_success("dead.example");
+		assert_eq!(
+			breaker.record_success_at("dead.example", after + Duration::from_secs(1)),
+			Some(Closed {
+				blocked_for: Duration::from_secs(62),
+				open_count: 1,
+			})
+		);
+		// A success on a host that never opened is not a close.
+		breaker.record_failure_at("flaky.example", after);
+		assert_eq!(breaker.record_success_at("flaky.example", after), None);
 		assert_eq!(
 			breaker.check_at("dead.example", after),
 			BreakerDecision::Allow

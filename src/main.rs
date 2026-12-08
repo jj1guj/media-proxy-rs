@@ -5371,9 +5371,19 @@ impl ReqSummary {
 fn record_connect_success(
 	breaker: &Option<Arc<connect_breaker::ConnectBreaker>>,
 	host: &Option<String>,
+	stats: &GlobalStats,
 ) {
-	if let (Some(breaker), Some(host)) = (breaker, host) {
-		breaker.record_success(host);
+	let (Some(breaker), Some(host)) = (breaker, host) else {
+		return;
+	};
+	if let Some(closed) = breaker.record_success(host) {
+		tracing::warn!(
+			host,
+			blocked_secs = closed.blocked_for.as_secs(),
+			open_count = closed.open_count,
+			"connect breaker closed"
+		);
+		stats.observe_connect_breaker("closed");
 	}
 }
 
@@ -6419,7 +6429,7 @@ async fn get_file_inner(
 		}
 		let resp = match build_req().send().await {
 			Ok(resp) => {
-				record_connect_success(&connect_breaker, &breaker_host);
+				record_connect_success(&connect_breaker, &breaker_host, &global_stats);
 				if let Ok(mut t) = timings.lock() {
 					t.ttfb = send_start.elapsed().saturating_sub(throttle_wait_total);
 				}
@@ -6441,6 +6451,7 @@ async fn get_file_inner(
 				drop(throttle_permit.take());
 				let first_err = classify_reqwest_error(&e);
 				let is_connect_phase = e.is_connect() || e.is_timeout();
+				// 失敗はリクエスト単位で1回だけ数える(再試行の失敗は数えない)。
 				// 接続できないホストと判定された場合は再試行しない
 				let breaker_open = is_connect_phase
 					&& record_connect_failure(&connect_breaker, &breaker_host, &global_stats);
@@ -6603,7 +6614,7 @@ async fn get_file_inner(
 					}
 					match build_req().send().await {
 						Ok(resp) => {
-							record_connect_success(&connect_breaker, &breaker_host);
+							record_connect_success(&connect_breaker, &breaker_host, &global_stats);
 							if let Ok(mut t) = timings.lock() {
 								t.ttfb = send_start.elapsed().saturating_sub(throttle_wait_total);
 								t.retried = true;
@@ -6612,13 +6623,6 @@ async fn get_file_inner(
 							resp
 						}
 						Err(e2) => {
-							if e2.is_connect() || e2.is_timeout() {
-								record_connect_failure(
-									&connect_breaker,
-									&breaker_host,
-									&global_stats,
-								);
-							}
 							if throttle_permit
 								.as_ref()
 								.is_some_and(HostThrottlePermit::is_deadline_fallback)

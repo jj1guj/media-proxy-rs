@@ -3490,7 +3490,7 @@
                     "kind": "DataQuery",
                     "spec": {
                       "editorMode": "code",
-                      "expr": "sum by (event) (rate(media_proxy_connect_breaker_events_total[5m])) or label_replace(vector(0), \"event\", \"opened\", \"\", \"\") or label_replace(vector(0), \"event\", \"probe\", \"\", \"\") or label_replace(vector(0), \"event\", \"blocked\", \"\", \"\")",
+                      "expr": "sum by (event) (rate(media_proxy_connect_breaker_events_total[5m])) or label_replace(vector(0), \"event\", \"opened\", \"\", \"\") or label_replace(vector(0), \"event\", \"probe\", \"\", \"\") or label_replace(vector(0), \"event\", \"blocked\", \"\", \"\") or label_replace(vector(0), \"event\", \"closed\", \"\", \"\")",
                       "legendFormat": "{{event}}",
                       "range": true
                     },
@@ -3504,7 +3504,7 @@
             "transformations": []
           }
         },
-        "description": "Per-second rate of connect breaker events: opened (a host stopped accepting connections), probe (one request checks whether the host is back), blocked (failed immediately without connecting).",
+        "description": "Per-second rate of connect breaker events: opened (a host stopped accepting connections), probe (one request checks whether the host is back), blocked (failed immediately without connecting), closed (a blocked host answered again).",
         "id": 39,
         "links": [],
         "title": "Connect breaker events",
