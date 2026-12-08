@@ -264,7 +264,6 @@ Wait側429はPass側の24時間時計をリセットしません。各ホスト�
 | `media_proxy_source_cache_requests_total`         | Counter   | source cache参照結果別累積数           |
 | `media_proxy_source_cache_writes_total`           | Counter   | source cache書込み結果別累積数         |
 | `media_proxy_source_cache_rescues_total`          | Counter   | source stale救済結果・理由別累積数     |
-| `media_proxy_source_cache_capacity_bytes`         | Gauge     | source cacheの設定容量                 |
 | `media_proxy_source_cache_disk_read_bytes_total`  | Counter   | source cacheのdisk読込み累積バイト数   |
 | `media_proxy_source_cache_disk_write_bytes_total` | Counter   | source cacheのdisk書込み累積バイト数   |
 | `media_proxy_source_cache_expired_removals_total` | Counter   | 期限切れsource entryの削除累積数       |
@@ -297,16 +296,12 @@ OTLPが有効な場合、source cacheはfoyerの内部メトリクスも`name="s
 | `media_proxy_fetch_retry_attempts_total`                              | Counter   | fetchリトライ累積数                  |
 | `media_proxy_fetch_retry_successes_total`                             | Counter   | fetchリトライ成功累積数              |
 | `media_proxy_connect_breaker_events_total`                            | Counter   | 接続ブレーカーのイベント別累積数     |
-| `media_proxy_upstream_429_rescue_attempts_total`                      | Counter   | 上流429救済試行累積数                |
 | `media_proxy_upstream_429_rescue_outcomes_total`                      | Counter   | 上流429救済結果別累積数              |
-| `media_proxy_host_throttle_deadline_fallback_attempts_total`          | Counter   | 期限直前の最終送信枠試行累積数       |
 | `media_proxy_host_throttle_deadline_fallback_outcomes_total`          | Counter   | 最終送信枠結果別累積数               |
 | `media_proxy_host_throttle_deadline_fallback_terminal_outcomes_total` | Counter   | 最終送信枠取得後の上流結果別累積数   |
 | `media_proxy_dns_cache_requests_total`                                | Counter   | DNSキャッシュ結果別累積数            |
 | `media_proxy_dns_cache_entries`                                       | Gauge     | DNSキャッシュエントリ数              |
 | `media_proxy_dns_cache_capacity_entries`                              | Gauge     | DNSキャッシュエントリ上限            |
-| `media_proxy_dns_retry_attempts_total`                                | Counter   | DNSリトライ累積数                    |
-| `media_proxy_dns_retry_successes_total`                               | Counter   | DNSリトライ成功累積数                |
 | `media_proxy_stale_served_total`                                      | Counter   | staleキャッシュ提供累積数            |
 | `media_proxy_animations_total`                                        | Counter   | アニメーション処理累積数             |
 | `media_proxy_animation_frames_total`                                  | Counter   | アニメーション処理フレーム累積数     |
@@ -319,7 +314,7 @@ DNSキャッシュ結果の属性 `result` は `hit`、`stale`、`miss` の3種�
 最終送信枠結果の属性`result`は`acquired`、`initial_timeout`、`429_retry_timeout`、`connect_retry_timeout`の4種類です。
 最終送信枠取得後の上流結果の属性`result`は`response_2xx`、`response_429`、`response_other`、`connect_timeout`、`body_error`、`request_deadline_exceeded`の6種類です。同じ上流送信について複数の結果は記録しません。
 
-`media_proxy_host_throttle_requests_total`、`media_proxy_host_throttle_wait_duration`、`media_proxy_upstream_429_rescue_attempts_total`、`media_proxy_upstream_429_rescue_outcomes_total`、`media_proxy_host_throttle_deadline_fallback_attempts_total`、`media_proxy_host_throttle_deadline_fallback_outcomes_total`には、宛先ホストを表す属性`host`を付けます。`host_throttle.proactive_hosts`または`host_throttle.observation_hosts`に指定したホストだけホスト名を使い、それ以外は`other`にまとめます。
+`media_proxy_host_throttle_requests_total`、`media_proxy_host_throttle_wait_duration`、`media_proxy_upstream_429_rescue_outcomes_total`、`media_proxy_host_throttle_deadline_fallback_outcomes_total`には、宛先ホストを表す属性`host`を付けます。`host_throttle.proactive_hosts`または`host_throttle.observation_hosts`に指定したホストだけホスト名を使い、それ以外は`other`にまとめます。
 
 ### ドメイン構造化ログ
 

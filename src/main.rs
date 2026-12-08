@@ -2461,7 +2461,6 @@ struct OtlpMetrics {
 	source_cache_requests: Counter<u64>,
 	source_cache_writes: Counter<u64>,
 	source_cache_rescues: Counter<u64>,
-	source_cache_capacity_bytes: Gauge<u64>,
 	source_cache_disk_read_bytes: Counter<u64>,
 	source_cache_disk_write_bytes: Counter<u64>,
 	source_cache_expired_removals: Counter<u64>,
@@ -2485,16 +2484,12 @@ struct OtlpMetrics {
 	fetch_retry_attempts: Counter<u64>,
 	connect_breaker_events: Counter<u64>,
 	fetch_retry_successes: Counter<u64>,
-	upstream_429_rescue_attempts: Counter<u64>,
 	upstream_429_rescue_outcomes: Counter<u64>,
-	host_throttle_deadline_fallback_attempts: Counter<u64>,
 	host_throttle_deadline_fallback_outcomes: Counter<u64>,
 	host_throttle_deadline_fallback_terminal_outcomes: Counter<u64>,
 	dns_cache_requests: Counter<u64>,
 	dns_cache_entries: Gauge<u64>,
 	dns_cache_capacity_entries: Gauge<u64>,
-	dns_retry_attempts: Counter<u64>,
-	dns_retry_successes: Counter<u64>,
 	stale_served: Counter<u64>,
 	animations: Counter<u64>,
 	animation_frames: Counter<u64>,
@@ -2558,9 +2553,6 @@ impl OtlpMetrics {
 			source_cache_rescues: meter
 				.u64_counter("media_proxy_source_cache_rescues_total")
 				.build(),
-			source_cache_capacity_bytes: meter
-				.u64_gauge("media_proxy_source_cache_capacity_bytes")
-				.build(),
 			source_cache_disk_read_bytes: meter
 				.u64_counter("media_proxy_source_cache_disk_read_bytes_total")
 				.build(),
@@ -2605,14 +2597,8 @@ impl OtlpMetrics {
 			fetch_retry_successes: meter
 				.u64_counter("media_proxy_fetch_retry_successes_total")
 				.build(),
-			upstream_429_rescue_attempts: meter
-				.u64_counter("media_proxy_upstream_429_rescue_attempts_total")
-				.build(),
 			upstream_429_rescue_outcomes: meter
 				.u64_counter("media_proxy_upstream_429_rescue_outcomes_total")
-				.build(),
-			host_throttle_deadline_fallback_attempts: meter
-				.u64_counter("media_proxy_host_throttle_deadline_fallback_attempts_total")
 				.build(),
 			host_throttle_deadline_fallback_outcomes: meter
 				.u64_counter("media_proxy_host_throttle_deadline_fallback_outcomes_total")
@@ -2626,12 +2612,6 @@ impl OtlpMetrics {
 			dns_cache_entries: meter.u64_gauge("media_proxy_dns_cache_entries").build(),
 			dns_cache_capacity_entries: meter
 				.u64_gauge("media_proxy_dns_cache_capacity_entries")
-				.build(),
-			dns_retry_attempts: meter
-				.u64_counter("media_proxy_dns_retry_attempts_total")
-				.build(),
-			dns_retry_successes: meter
-				.u64_counter("media_proxy_dns_retry_successes_total")
 				.build(),
 			stale_served: meter.u64_counter("media_proxy_stale_served_total").build(),
 			animations: meter.u64_counter("media_proxy_animations_total").build(),
@@ -2766,7 +2746,6 @@ impl OtlpMetrics {
 		&self,
 		snapshot: ResourceSnapshot,
 		eviction_deltas: (u64, u64),
-		dns_retry_deltas: (u64, u64),
 		source_cache_deltas: (u64, u64, u64),
 	) {
 		self.cache_entries.record(snapshot.cache_entries, &[]);
@@ -2775,8 +2754,6 @@ impl OtlpMetrics {
 			.record(snapshot.cache_capacity_bytes, &[]);
 		self.cache_capacity_evictions.add(eviction_deltas.0, &[]);
 		self.cache_expired_evictions.add(eviction_deltas.1, &[]);
-		self.source_cache_capacity_bytes
-			.record(snapshot.source_cache_capacity_bytes, &[]);
 		self.source_cache_disk_read_bytes
 			.add(source_cache_deltas.0, &[]);
 		self.source_cache_disk_write_bytes
@@ -2797,8 +2774,6 @@ impl OtlpMetrics {
 			.record(snapshot.dns_cache_entries, &[]);
 		self.dns_cache_capacity_entries
 			.record(snapshot.dns_cache_capacity_entries, &[]);
-		self.dns_retry_attempts.add(dns_retry_deltas.0, &[]);
-		self.dns_retry_successes.add(dns_retry_deltas.1, &[]);
 		self.uptime.record(snapshot.uptime_seconds, &[]);
 	}
 }
@@ -2823,7 +2798,6 @@ struct ResourceSnapshot {
 	cache_entries: u64,
 	cache_bytes: u64,
 	cache_capacity_bytes: u64,
-	source_cache_capacity_bytes: u64,
 	singleflight_active: u64,
 	downloads_active: u64,
 	downloads_limit: u64,
@@ -2850,7 +2824,6 @@ fn record_resource_metrics(
 	source_cache: Option<&source_cache::SourceCache>,
 	process_started: Instant,
 	previous_evictions: &mut (u64, u64),
-	previous_dns_retries: &mut (u64, u64),
 	previous_source_cache_stats: &mut source_cache::SourceCacheStats,
 ) {
 	let (cache_entries, cache_bytes) = response_cache.stats();
@@ -2860,16 +2833,6 @@ fn record_resource_metrics(
 		cumulative_evictions.1.saturating_sub(previous_evictions.1),
 	);
 	*previous_evictions = cumulative_evictions;
-	let cumulative_dns_retries = dns_cache.cumulative_retries();
-	let dns_retry_deltas = (
-		cumulative_dns_retries
-			.0
-			.saturating_sub(previous_dns_retries.0),
-		cumulative_dns_retries
-			.1
-			.saturating_sub(previous_dns_retries.1),
-	);
-	*previous_dns_retries = cumulative_dns_retries;
 	let source_cache_stats = source_cache.map(|cache| cache.stats()).unwrap_or_default();
 	let source_cache_deltas = (
 		source_cache_stats
@@ -2888,7 +2851,6 @@ fn record_resource_metrics(
 			cache_entries: cache_entries as u64,
 			cache_bytes: cache_bytes as u64,
 			cache_capacity_bytes,
-			source_cache_capacity_bytes: source_cache_stats.capacity_bytes,
 			singleflight_active: response_cache.inflight_count() as u64,
 			downloads_active: download_limit.saturating_sub(download_semaphore.available_permits())
 				as u64,
@@ -2903,7 +2865,6 @@ fn record_resource_metrics(
 			uptime_seconds: process_started.elapsed().as_secs_f64(),
 		},
 		eviction_deltas,
-		dns_retry_deltas,
 		source_cache_deltas,
 	);
 }
@@ -3252,14 +3213,9 @@ impl GlobalStats {
 				.add(1, &[KeyValue::new("event", event)]);
 		}
 	}
-	fn start_upstream_429_rescue(&self, host: &str) {
+	fn start_upstream_429_rescue(&self) {
 		self.upstream_429_rescue_attempts
 			.fetch_add(1, Ordering::Relaxed);
-		if let Some(metrics) = &self.otlp {
-			metrics
-				.upstream_429_rescue_attempts
-				.add(1, &[KeyValue::new("host", host.to_owned())]);
-		}
 	}
 	fn complete_upstream_429_rescue(&self, result: &'static str, host: &str) {
 		let counter = match result {
@@ -3330,13 +3286,13 @@ impl GlobalStats {
 			context.timeout_result()
 		};
 		if let Some(metrics) = &self.otlp {
-			let host = KeyValue::new("host", host.to_owned());
-			metrics
-				.host_throttle_deadline_fallback_attempts
-				.add(1, std::slice::from_ref(&host));
-			metrics
-				.host_throttle_deadline_fallback_outcomes
-				.add(1, &[KeyValue::new("result", outcome), host]);
+			metrics.host_throttle_deadline_fallback_outcomes.add(
+				1,
+				&[
+					KeyValue::new("result", outcome),
+					KeyValue::new("host", host.to_owned()),
+				],
+			);
 		}
 	}
 	fn observe_deadline_fallback_terminal(&self, result: &'static str) {
@@ -3495,7 +3451,7 @@ impl Upstream429RescueGuard {
 	fn start(&mut self, host: String) {
 		if !self.pending {
 			self.pending = true;
-			self.stats.start_upstream_429_rescue(&host);
+			self.stats.start_upstream_429_rescue();
 			self.host = host;
 		}
 	}
@@ -4203,7 +4159,6 @@ fn main() {
 			let interval_ms = arg_tup.1.otlp_export_interval_ms;
 			tokio::spawn(async move {
 				let mut previous_evictions = (0, 0);
-				let mut previous_dns_retries = (0, 0);
 				let mut previous_source_cache_stats = source_cache::SourceCacheStats::default();
 				let mut interval = tokio::time::interval(Duration::from_millis(interval_ms));
 				loop {
@@ -4222,7 +4177,6 @@ fn main() {
 						source_cache.as_deref(),
 						process_started,
 						&mut previous_evictions,
-						&mut previous_dns_retries,
 						&mut previous_source_cache_stats,
 					);
 				}
@@ -4852,8 +4806,6 @@ pub struct DnsCache {
 	lookup_semaphore: Arc<Semaphore>,
 	retry_attempts: AtomicU64,
 	retry_saved: AtomicU64,
-	retry_attempts_total: AtomicU64,
-	retry_saved_total: AtomicU64,
 }
 
 struct DnsFlightGuard<'a> {
@@ -4905,8 +4857,6 @@ impl DnsCache {
 			lookup_semaphore: Arc::new(Semaphore::new(128)),
 			retry_attempts: AtomicU64::new(0),
 			retry_saved: AtomicU64::new(0),
-			retry_attempts_total: AtomicU64::new(0),
-			retry_saved_total: AtomicU64::new(0),
 		}
 	}
 	/// エントリのTTLを返す。タイムアウト由来の失敗は短いTTL(2秒)、確定的失敗はnegative_ttl。
@@ -4935,12 +4885,6 @@ impl DnsCache {
 		(
 			self.retry_attempts.swap(0, Ordering::Relaxed),
 			self.retry_saved.swap(0, Ordering::Relaxed),
-		)
-	}
-	pub(crate) fn cumulative_retries(&self) -> (u64, u64) {
-		(
-			self.retry_attempts_total.load(Ordering::Relaxed),
-			self.retry_saved_total.load(Ordering::Relaxed),
 		)
 	}
 
@@ -5004,11 +4948,9 @@ impl DnsCache {
 			Err(e) if e.contains("timeout") => {
 				// タイムアウト→1回リトライ
 				self.retry_attempts.fetch_add(1, Ordering::Relaxed);
-				self.retry_attempts_total.fetch_add(1, Ordering::Relaxed);
 				let retry = self.do_lookup(host, port).await;
 				if retry.is_ok() {
 					self.retry_saved.fetch_add(1, Ordering::Relaxed);
-					self.retry_saved_total.fetch_add(1, Ordering::Relaxed);
 				}
 				retry
 			}
@@ -8227,7 +8169,6 @@ mod metrics_tests {
 				cache_entries: 2,
 				cache_bytes: 1024,
 				cache_capacity_bytes: 4096,
-				source_cache_capacity_bytes: 8192,
 				singleflight_active: 1,
 				downloads_active: 2,
 				downloads_limit: 4,
@@ -8239,7 +8180,6 @@ mod metrics_tests {
 				dns_cache_capacity_entries: 1024,
 				uptime_seconds: 1.0,
 			},
-			(1, 1),
 			(1, 1),
 			(10, 20, 1),
 		);
@@ -8332,7 +8272,6 @@ mod metrics_tests {
 			"media_proxy_source_cache_requests_total",
 			"media_proxy_source_cache_writes_total",
 			"media_proxy_source_cache_rescues_total",
-			"media_proxy_source_cache_capacity_bytes",
 			"media_proxy_source_cache_disk_read_bytes_total",
 			"media_proxy_source_cache_disk_write_bytes_total",
 			"media_proxy_source_cache_expired_removals_total",
@@ -8356,16 +8295,12 @@ mod metrics_tests {
 			"media_proxy_fetch_retry_attempts_total",
 			"media_proxy_fetch_retry_successes_total",
 			"media_proxy_connect_breaker_events_total",
-			"media_proxy_upstream_429_rescue_attempts_total",
 			"media_proxy_upstream_429_rescue_outcomes_total",
-			"media_proxy_host_throttle_deadline_fallback_attempts_total",
 			"media_proxy_host_throttle_deadline_fallback_outcomes_total",
 			"media_proxy_host_throttle_deadline_fallback_terminal_outcomes_total",
 			"media_proxy_dns_cache_requests_total",
 			"media_proxy_dns_cache_entries",
 			"media_proxy_dns_cache_capacity_entries",
-			"media_proxy_dns_retry_attempts_total",
-			"media_proxy_dns_retry_successes_total",
 			"media_proxy_stale_served_total",
 			"media_proxy_animations_total",
 			"media_proxy_animation_frames_total",
@@ -11216,12 +11151,8 @@ mod network_policy_tests {
 		let cache = test_dns_cache(Duration::from_millis(20));
 		cache.retry_attempts.fetch_add(2, Ordering::Relaxed);
 		cache.retry_saved.fetch_add(1, Ordering::Relaxed);
-		cache.retry_attempts_total.fetch_add(2, Ordering::Relaxed);
-		cache.retry_saved_total.fetch_add(1, Ordering::Relaxed);
-		assert_eq!(cache.cumulative_retries(), (2, 1));
 		assert_eq!(cache.swap_reset_retries(), (2, 1));
 		assert_eq!(cache.swap_reset_retries(), (0, 0));
-		assert_eq!(cache.cumulative_retries(), (2, 1));
 	}
 	#[test]
 	fn parse_valid_config() {
