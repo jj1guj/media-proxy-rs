@@ -371,7 +371,7 @@ docker compose -f compose.example.yml up -d
 | `observability/grafana/provisioning/dashboards`  | `/etc/grafana/provisioning/dashboards`    |
 | `observability/grafana/dashboards`               | `/var/lib/grafana/dashboards/media-proxy` |
 
-provisioning後は `Media Proxy` フォルダーに `Media Proxy Overview` ダッシュボードが作成されます。既定範囲は直近30分、更新間隔は5秒です。RPS、エラー率、レイテンシ、キャッシュ、リソース使用量、上流障害、最終送信枠取得後の上流結果、出力形式、Prometheusで集計したドメインTop 10を表示します。`Telemetry freshness` が30秒を超えるか `No data - check media-proxy / Alloy` になった場合は、media-proxyまたはAlloyからの送信停止を確認してください。
+provisioning後は `Media Proxy` フォルダーに `Media Proxy Overview` ダッシュボードが作成されます。既定範囲は直近30分、更新間隔は5秒です。RPS、エラー率、レイテンシ、キャッシュ、リソース使用量、上流障害、ホスト別の流量制御結果と429による表示失敗、接続ブレーカー、出力形式、Prometheusで集計したドメインTop 10を表示します。`Telemetry freshness` が30秒を超えるか `No data - check media-proxy / Alloy` になった場合は、media-proxyまたはAlloyからの送信停止を確認してください。
 
 ## media-proxy.jiskey.dev 向け運用設定
 

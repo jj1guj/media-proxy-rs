@@ -2243,75 +2243,6 @@
         }
       }
     },
-    "panel-27": {
-      "kind": "Panel",
-      "spec": {
-        "data": {
-          "kind": "QueryGroup",
-          "spec": {
-            "queries": [
-              {
-                "kind": "PanelQuery",
-                "spec": {
-                  "hidden": false,
-                  "query": {
-                    "datasource": {
-                      "name": "$prometheus"
-                    },
-                    "group": "prometheus",
-                    "kind": "DataQuery",
-                    "spec": {
-                      "editorMode": "code",
-                      "expr": "sum by (result) (rate(media_proxy_host_throttle_deadline_fallback_terminal_outcomes_total[1m])) or label_replace(vector(0), \"result\", \"response_2xx\", \"\", \"\") or label_replace(vector(0), \"result\", \"response_429\", \"\", \"\") or label_replace(vector(0), \"result\", \"response_other\", \"\", \"\") or label_replace(vector(0), \"result\", \"connect_timeout\", \"\", \"\") or label_replace(vector(0), \"result\", \"body_error\", \"\", \"\") or label_replace(vector(0), \"result\", \"request_deadline_exceeded\", \"\", \"\")",
-                      "legendFormat": "{{result}}",
-                      "range": true
-                    },
-                    "version": "v0"
-                  },
-                  "refId": "A"
-                }
-              }
-            ],
-            "queryOptions": {},
-            "transformations": []
-          }
-        },
-        "description": "Actual upstream terminal outcomes after acquiring the deadline fallback slot.",
-        "id": 27,
-        "links": [],
-        "title": "Deadline fallback terminal outcomes",
-        "vizConfig": {
-          "group": "timeseries",
-          "kind": "VizConfig",
-          "spec": {
-            "fieldConfig": {
-              "defaults": {
-                "color": {
-                  "mode": "palette-classic"
-                },
-                "unit": "reqps"
-              },
-              "overrides": []
-            },
-            "options": {
-              "legend": {
-                "calcs": [
-                  "lastNotNull"
-                ],
-                "displayMode": "table",
-                "placement": "bottom",
-                "showLegend": true
-              },
-              "tooltip": {
-                "mode": "multi",
-                "sort": "desc"
-              }
-            }
-          },
-          "version": ""
-        }
-      }
-    },
     "panel-9": {
       "kind": "Panel",
       "spec": {
@@ -2338,27 +2269,6 @@
                     "version": "v0"
                   },
                   "refId": "A"
-                }
-              },
-              {
-                "kind": "PanelQuery",
-                "spec": {
-                  "hidden": false,
-                  "query": {
-                    "datasource": {
-                      "name": "$prometheus"
-                    },
-                    "group": "prometheus",
-                    "kind": "DataQuery",
-                    "spec": {
-                      "editorMode": "code",
-                      "expr": "sum(rate(media_proxy_cache_expired_evictions_total[1m]))",
-                      "legendFormat": "Expired",
-                      "range": true
-                    },
-                    "version": "v0"
-                  },
-                  "refId": "B"
                 }
               }
             ],
@@ -3330,6 +3240,75 @@
           "version": ""
         }
       }
+    },
+    "panel-40": {
+      "kind": "Panel",
+      "spec": {
+        "data": {
+          "kind": "QueryGroup",
+          "spec": {
+            "queries": [
+              {
+                "kind": "PanelQuery",
+                "spec": {
+                  "hidden": false,
+                  "query": {
+                    "datasource": {
+                      "name": "$prometheus"
+                    },
+                    "group": "prometheus",
+                    "kind": "DataQuery",
+                    "spec": {
+                      "editorMode": "code",
+                      "expr": "sum by (host, result) (rate(media_proxy_host_throttle_requests_total[5m]))",
+                      "legendFormat": "{{host}} {{result}}",
+                      "range": true
+                    },
+                    "version": "v0"
+                  },
+                  "refId": "A"
+                }
+              }
+            ],
+            "queryOptions": {},
+            "transformations": []
+          }
+        },
+        "description": "Per-second rate of host throttle results: passed (sent without waiting), waited (sent after a throttle wait), rejected (the wait would exceed the limit). Hosts not listed in proactive_hosts or observation_hosts are grouped as \"other\".",
+        "id": 40,
+        "links": [],
+        "title": "Host throttle results by host",
+        "vizConfig": {
+          "group": "timeseries",
+          "kind": "VizConfig",
+          "spec": {
+            "fieldConfig": {
+              "defaults": {
+                "color": {
+                  "mode": "palette-classic"
+                },
+                "unit": "reqps"
+              },
+              "overrides": []
+            },
+            "options": {
+              "legend": {
+                "calcs": [
+                  "lastNotNull"
+                ],
+                "displayMode": "table",
+                "placement": "bottom",
+                "showLegend": true
+              },
+              "tooltip": {
+                "mode": "multi",
+                "sort": "desc"
+              }
+            }
+          },
+          "version": ""
+        }
+      }
     }
   },
   "layout": {
@@ -3784,24 +3763,11 @@
                     "spec": {
                       "element": {
                         "kind": "ElementReference",
-                        "name": "panel-27"
-                      },
-                      "height": 10,
-                      "width": 12,
-                      "x": 0,
-                      "y": 30
-                    }
-                  },
-                  {
-                    "kind": "GridLayoutItem",
-                    "spec": {
-                      "element": {
-                        "kind": "ElementReference",
                         "name": "panel-38"
                       },
                       "height": 10,
                       "width": 12,
-                      "x": 12,
+                      "x": 0,
                       "y": 30
                     }
                   },
@@ -3813,9 +3779,22 @@
                         "name": "panel-39"
                       },
                       "height": 10,
-                      "width": 12,
+                      "width": 24,
                       "x": 0,
                       "y": 40
+                    }
+                  },
+                  {
+                    "kind": "GridLayoutItem",
+                    "spec": {
+                      "element": {
+                        "kind": "ElementReference",
+                        "name": "panel-40"
+                      },
+                      "height": 10,
+                      "width": 12,
+                      "x": 12,
+                      "y": 30
                     }
                   }
                 ]
