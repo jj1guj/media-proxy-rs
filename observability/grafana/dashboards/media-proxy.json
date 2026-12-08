@@ -2654,83 +2654,6 @@
         }
       }
     },
-    "panel-30": {
-      "kind": "Panel",
-      "spec": {
-        "data": {
-          "kind": "QueryGroup",
-          "spec": {
-            "queries": [
-              {
-                "kind": "PanelQuery",
-                "spec": {
-                  "hidden": false,
-                  "query": {
-                    "datasource": {
-                      "name": "$prometheus"
-                    },
-                    "group": "prometheus",
-                    "kind": "DataQuery",
-                    "spec": {
-                      "editorMode": "code",
-                      "expr": "sum by (instance, type) (foyer_storage_block_engine_block{name=\"source\"})",
-                      "legendFormat": "{{instance}} {{type}}",
-                      "range": true
-                    },
-                    "version": "v0"
-                  },
-                  "refId": "A"
-                }
-              }
-            ],
-            "queryOptions": {},
-            "transformations": []
-          }
-        },
-        "description": "Source cache blocks by lifecycle state. The stacked total is fixed capacity in blocks, not live image bytes.",
-        "id": 30,
-        "links": [],
-        "title": "Source cache block states",
-        "vizConfig": {
-          "group": "timeseries",
-          "kind": "VizConfig",
-          "spec": {
-            "fieldConfig": {
-              "defaults": {
-                "color": {
-                  "mode": "palette-classic"
-                },
-                "custom": {
-                  "fillOpacity": 35,
-                  "lineWidth": 1,
-                  "stacking": {
-                    "group": "A",
-                    "mode": "normal"
-                  }
-                },
-                "unit": "short"
-              },
-              "overrides": []
-            },
-            "options": {
-              "legend": {
-                "calcs": [
-                  "lastNotNull"
-                ],
-                "displayMode": "table",
-                "placement": "bottom",
-                "showLegend": true
-              },
-              "tooltip": {
-                "mode": "multi",
-                "sort": "desc"
-              }
-            }
-          },
-          "version": "12.2.0"
-        }
-      }
-    },
     "panel-31": {
       "kind": "Panel",
       "spec": {
@@ -3664,24 +3587,11 @@
                     "spec": {
                       "element": {
                         "kind": "ElementReference",
-                        "name": "panel-30"
-                      },
-                      "height": 10,
-                      "width": 8,
-                      "x": 0,
-                      "y": 10
-                    }
-                  },
-                  {
-                    "kind": "GridLayoutItem",
-                    "spec": {
-                      "element": {
-                        "kind": "ElementReference",
                         "name": "panel-31"
                       },
                       "height": 10,
-                      "width": 8,
-                      "x": 8,
+                      "width": 12,
+                      "x": 0,
                       "y": 10
                     }
                   },
@@ -3693,8 +3603,8 @@
                         "name": "panel-32"
                       },
                       "height": 10,
-                      "width": 8,
-                      "x": 16,
+                      "width": 12,
+                      "x": 12,
                       "y": 10
                     }
                   },

@@ -2391,7 +2391,6 @@ dependencies = [
  "jxl-oxide",
  "libvips_dep",
  "mailparse",
- "mixtrics",
  "mp4parse",
  "num_cpus",
  "opentelemetry",
