@@ -253,6 +253,10 @@ struct HostThrottleConfig {
 	recovery_drain_rate_per_second: f64,
 	#[serde(default = "default_host_throttle_recovery_drain_burst")]
 	recovery_drain_burst: u32,
+	/// Send a request that could not get a send slot within its wait budget instead of
+	/// answering 503.
+	#[serde(default)]
+	fail_open_on_wait_timeout: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -437,6 +441,9 @@ struct HostThrottleWindow {
 	stale_instead_of_cooldown: u64,
 	drain_waited: u64,
 	drain_fail_open: u64,
+	fail_open_sends: u64,
+	fail_open_2xx: u64,
+	fail_open_429: u64,
 }
 
 struct RateProbeObservation {
@@ -559,6 +566,7 @@ struct HostThrottle {
 	queue_capacity: usize,
 	recovery_drain_rate_per_second: f64,
 	recovery_drain_burst: f64,
+	fail_open_on_wait_timeout: bool,
 	observation_hosts: HashSet<String>,
 	observation_interval: Duration,
 	proactive_hosts: HashMap<String, ProactiveHostConfig>,
@@ -605,6 +613,9 @@ struct HostThrottleObservation {
 	stale_instead_of_cooldown: u64,
 	drain_waited: u64,
 	drain_fail_open: u64,
+	fail_open_sends: u64,
+	fail_open_2xx: u64,
+	fail_open_429: u64,
 }
 
 impl HostThrottle {
@@ -753,6 +764,7 @@ impl HostThrottle {
 		throttle.observation_interval = Duration::from_millis(config.observation_interval_ms);
 		throttle.recovery_drain_rate_per_second = config.recovery_drain_rate_per_second;
 		throttle.recovery_drain_burst = f64::from(config.recovery_drain_burst);
+		throttle.fail_open_on_wait_timeout = config.fail_open_on_wait_timeout;
 		throttle.proactive_hosts = proactive_hosts;
 		throttle.proactive_state_path = config.proactive_state_path.clone();
 		throttle.restore_proactive_states();
@@ -892,6 +904,7 @@ impl HostThrottle {
 			queue_capacity,
 			recovery_drain_rate_per_second: 0.0,
 			recovery_drain_burst: f64::from(default_host_throttle_recovery_drain_burst()),
+			fail_open_on_wait_timeout: false,
 			observation_hosts: HashSet::new(),
 			observation_interval: Duration::from_millis(
 				default_host_throttle_observation_interval_ms(),
@@ -1033,6 +1046,32 @@ impl HostThrottle {
 			_gate: None,
 			_deadline_slot: None,
 		})
+	}
+
+	/// Counts a request sent without a send slot because its wait budget ran out.
+	async fn record_fail_open(&self, url: &reqwest::Url) {
+		let Some(host) = Self::host_key(url) else {
+			return;
+		};
+		let mut states = self.states.lock().await;
+		let state = self.state_for_host(&mut states, &host, Instant::now());
+		state.window.sends = state.window.sends.saturating_add(1);
+		state.window.fail_open_sends = state.window.fail_open_sends.saturating_add(1);
+	}
+
+	async fn record_fail_open_response(&self, url: &reqwest::Url, status: reqwest::StatusCode) {
+		let Some(host) = Self::host_key(url) else {
+			return;
+		};
+		let mut states = self.states.lock().await;
+		let Some(state) = states.get_mut(&host) else {
+			return;
+		};
+		if status.is_success() {
+			state.window.fail_open_2xx = state.window.fail_open_2xx.saturating_add(1);
+		} else if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+			state.window.fail_open_429 = state.window.fail_open_429.saturating_add(1);
+		}
 	}
 
 	fn observation_interval(&self) -> Option<Duration> {
@@ -1694,7 +1733,8 @@ impl HostThrottle {
 				|| window.stale_instead_of_reject > 0
 				|| window.stale_instead_of_cooldown > 0
 				|| window.drain_waited > 0
-				|| window.drain_fail_open > 0;
+				|| window.drain_fail_open > 0
+				|| window.fail_open_sends > 0;
 			if !has_activity {
 				continue;
 			}
@@ -1744,6 +1784,9 @@ impl HostThrottle {
 				stale_instead_of_cooldown: window.stale_instead_of_cooldown,
 				drain_waited: window.drain_waited,
 				drain_fail_open: window.drain_fail_open,
+				fail_open_sends: window.fail_open_sends,
+				fail_open_2xx: window.fail_open_2xx,
+				fail_open_429: window.fail_open_429,
 			});
 		}
 		drop(states);
@@ -2410,6 +2453,29 @@ fn log_upstream_429(url: &reqwest::Url, headers: &reqwest::header::HeaderMap) {
 	);
 }
 
+/// Records the deadline fallback result and decides what to do when it timed out.
+/// Returns true when the request should be sent without a send slot (fail-open)
+/// instead of answering 503. `already_failed_open` is true when this request was
+/// already sent once this way: a second send would land in the same cooldown.
+async fn record_deadline_fallback(
+	throttle: &HostThrottle,
+	url: &reqwest::Url,
+	metric_host: &str,
+	stats: &GlobalStats,
+	context: DeadlineFallbackContext,
+	fallback: &Result<HostThrottlePermit, HostThrottleRejection>,
+	already_failed_open: bool,
+) -> bool {
+	if fallback.is_err() && throttle.fail_open_on_wait_timeout && !already_failed_open {
+		stats.observe_deadline_fallback_fail_open(metric_host);
+		throttle.record_fail_open(url).await;
+		true
+	} else {
+		stats.observe_deadline_fallback(fallback, context, metric_host);
+		false
+	}
+}
+
 fn throttle_wait_budget(config: &ConfigFile, request_started: Instant) -> Duration {
 	let request_timeout = Duration::from_millis(config.timeout);
 	let fetch_reserve = Duration::from_millis(config.connect_timeout_ms.min(config.timeout));
@@ -2968,6 +3034,7 @@ struct GlobalStats {
 	throttle_initial_wait_timeouts: AtomicU64,
 	throttle_429_retry_wait_timeouts: AtomicU64,
 	throttle_connect_retry_wait_timeouts: AtomicU64,
+	throttle_wait_fail_open: AtomicU64,
 	throttle_deadline_fallback_response_2xx: AtomicU64,
 	throttle_deadline_fallback_response_429: AtomicU64,
 	throttle_deadline_fallback_response_other: AtomicU64,
@@ -3049,6 +3116,7 @@ impl GlobalStats {
 			throttle_initial_wait_timeouts: AtomicU64::new(0),
 			throttle_429_retry_wait_timeouts: AtomicU64::new(0),
 			throttle_connect_retry_wait_timeouts: AtomicU64::new(0),
+			throttle_wait_fail_open: AtomicU64::new(0),
 			throttle_deadline_fallback_response_2xx: AtomicU64::new(0),
 			throttle_deadline_fallback_response_429: AtomicU64::new(0),
 			throttle_deadline_fallback_response_other: AtomicU64::new(0),
@@ -3289,6 +3357,21 @@ impl GlobalStats {
 				1,
 				&[
 					KeyValue::new("result", outcome),
+					KeyValue::new("host", host.to_owned()),
+				],
+			);
+		}
+	}
+	/// A request whose wait budget ran out is sent anyway instead of answering 503.
+	fn observe_deadline_fallback_fail_open(&self, host: &str) {
+		self.throttle_deadline_fallback_attempts
+			.fetch_add(1, Ordering::Relaxed);
+		self.throttle_wait_fail_open.fetch_add(1, Ordering::Relaxed);
+		if let Some(metrics) = &self.otlp {
+			metrics.host_throttle_deadline_fallback_outcomes.add(
+				1,
+				&[
+					KeyValue::new("result", "fail_open"),
 					KeyValue::new("host", host.to_owned()),
 				],
 			);
@@ -4134,6 +4217,9 @@ fn main() {
 								stale_instead_of_cooldown = observation.stale_instead_of_cooldown,
 								drain_waited = observation.drain_waited,
 								drain_fail_open = observation.drain_fail_open,
+								fail_open_sends = observation.fail_open_sends,
+								fail_open_2xx = observation.fail_open_2xx,
+								fail_open_429 = observation.fail_open_429,
 								"host_throttle_window"
 							);
 						}
@@ -4224,6 +4310,9 @@ fn main() {
 						.swap(0, Ordering::Relaxed);
 					let throttle_connect_retry_wait_timeouts = stats
 						.throttle_connect_retry_wait_timeouts
+						.swap(0, Ordering::Relaxed);
+					let throttle_wait_fail_open = stats
+						.throttle_wait_fail_open
 						.swap(0, Ordering::Relaxed);
 					let throttle_deadline_fallback_response_2xx = stats
 						.throttle_deadline_fallback_response_2xx
@@ -4350,6 +4439,7 @@ fn main() {
 						throttle_initial_wait_timeouts,
 						throttle_429_retry_wait_timeouts,
 						throttle_connect_retry_wait_timeouts,
+						throttle_wait_fail_open,
 						throttle_deadline_fallback_response_2xx,
 						throttle_deadline_fallback_response_429,
 						throttle_deadline_fallback_response_other,
@@ -6091,7 +6181,12 @@ async fn get_file_inner(
 	let mut upstream_429_rescue = Upstream429RescueGuard::new(global_stats.clone());
 	let mut upstream_429_retry_succeeded = false;
 	let mut deadline_fallback_response_pending = false;
+	// The current send goes out without a send slot because its wait budget ran out.
+	let mut fail_open_send;
+	// This request has already been sent once that way.
+	let mut failed_open = false;
 	let resp = loop {
+		fail_open_send = false;
 		let breaker_host = connect_breaker
 			.as_ref()
 			.and(current_url.host_str())
@@ -6285,14 +6380,28 @@ async fn get_file_inner(
 									final_rejection.shadow_decision,
 								)
 								.await;
-							global_stats.observe_deadline_fallback(
-								&fallback,
-								fallback_context,
+							let fail_open = record_deadline_fallback(
+								throttle,
+								&current_url,
 								&metric_host,
-							);
+								&global_stats,
+								fallback_context,
+								&fallback,
+								failed_open,
+							)
+							.await;
 							global_stats.observe_host_throttle(&fallback, &metric_host);
 							match fallback {
 								Ok(permit) => Some(permit),
+								Err(fallback_rejection) if fail_open => {
+									throttle_wait_total += fallback_rejection.waited;
+									if let Ok(mut t) = timings.lock() {
+										t.wait += fallback_rejection.waited;
+									}
+									fail_open_send = true;
+									failed_open = true;
+									None
+								}
 								Err(fallback_rejection) => {
 									throttle_wait_total += fallback_rejection.waited;
 									let (fetch_error, summary_error) = match fallback_context {
@@ -6491,14 +6600,29 @@ async fn get_file_inner(
 												final_rejection.shadow_decision,
 											)
 											.await;
-										global_stats.observe_deadline_fallback(
-											&fallback,
-											DeadlineFallbackContext::ConnectRetry,
+										let fail_open = record_deadline_fallback(
+											throttle,
+											&current_url,
 											&metric_host,
-										);
+											&global_stats,
+											DeadlineFallbackContext::ConnectRetry,
+											&fallback,
+											failed_open,
+										)
+										.await;
 										global_stats.observe_host_throttle(&fallback, &metric_host);
 										match fallback {
 											Ok(permit) => Some(permit),
+											Err(fallback_rejection) if fail_open => {
+												throttle_wait_total += fallback_rejection.waited;
+												if let Ok(mut t) = timings.lock() {
+													t.wait += fallback_rejection.waited;
+													t.retried = true;
+												}
+												fail_open_send = true;
+												failed_open = true;
+												None
+											}
 											Err(fallback_rejection) => {
 												throttle_wait_total += fallback_rejection.waited;
 												if let Ok(mut t) = timings.lock() {
@@ -6693,6 +6817,11 @@ async fn get_file_inner(
 					shadow_decision,
 				)
 				.await;
+			if fail_open_send {
+				throttle
+					.record_fail_open_response(&current_url, resp.status())
+					.await;
+			}
 		}
 		let used_deadline_fallback = throttle_permit
 			.as_ref()
@@ -8603,6 +8732,7 @@ mod network_policy_tests {
 			proactive_state_path: None,
 			recovery_drain_rate_per_second: 0.0,
 			recovery_drain_burst: default_host_throttle_recovery_drain_burst(),
+			fail_open_on_wait_timeout: false,
 		}
 	}
 
@@ -10593,6 +10723,144 @@ mod network_policy_tests {
 	}
 
 	#[test]
+	fn wait_timeout_fails_open_only_when_enabled() {
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_time()
+			.build()
+			.unwrap();
+		runtime.block_on(async {
+			let target = reqwest::Url::parse("https://reactive.example/image.webp").unwrap();
+			let timed_out = || -> Result<HostThrottlePermit, HostThrottleRejection> {
+				Err(HostThrottleRejection {
+					waited: Duration::from_secs(20),
+					retry_after: Duration::from_secs(1),
+					shadow_decision: None,
+				})
+			};
+			let contexts = [
+				DeadlineFallbackContext::Initial,
+				DeadlineFallbackContext::Upstream429Retry,
+				DeadlineFallbackContext::ConnectRetry,
+			];
+
+			// Disabled: every path still answers 503 and counts the timeout.
+			let throttle = HostThrottle::new(&throttle_config("media.example")).unwrap();
+			let stats = GlobalStats::new();
+			for context in contexts {
+				assert!(
+					!record_deadline_fallback(
+						&throttle,
+						&target,
+						"other",
+						&stats,
+						context,
+						&timed_out(),
+						false
+					)
+					.await
+				);
+			}
+			assert_eq!(
+				stats.throttle_initial_wait_timeouts.load(Ordering::Relaxed),
+				1
+			);
+			assert_eq!(
+				stats.throttle_429_retry_wait_timeouts.load(Ordering::Relaxed),
+				1
+			);
+			assert_eq!(
+				stats
+					.throttle_connect_retry_wait_timeouts
+					.load(Ordering::Relaxed),
+				1
+			);
+			assert_eq!(stats.throttle_wait_fail_open.load(Ordering::Relaxed), 0);
+
+			// Enabled: every path sends instead, and the send is counted on the host.
+			let mut config = throttle_config("media.example");
+			config.fail_open_on_wait_timeout = true;
+			let throttle = HostThrottle::new(&config).unwrap();
+			let stats = GlobalStats::new();
+			for context in contexts {
+				assert!(
+					record_deadline_fallback(
+						&throttle,
+						&target,
+						"other",
+						&stats,
+						context,
+						&timed_out(),
+						false
+					)
+					.await
+				);
+			}
+			assert_eq!(stats.throttle_wait_fail_open.load(Ordering::Relaxed), 3);
+			assert_eq!(
+				stats.throttle_deadline_fallback_attempts.load(Ordering::Relaxed),
+				3
+			);
+			assert_eq!(
+				stats.throttle_initial_wait_timeouts.load(Ordering::Relaxed),
+				0
+			);
+			// An acquired slot is not a timeout and does not fail open.
+			let acquired: Result<HostThrottlePermit, HostThrottleRejection> =
+				Ok(HostThrottlePermit {
+					waited: Duration::ZERO,
+					throttled: true,
+					shadow_decision: None,
+					prefer_stale: false,
+					_gate: None,
+					_deadline_slot: None,
+				});
+			assert!(
+				!record_deadline_fallback(
+					&throttle,
+					&target,
+					"other",
+					&stats,
+					DeadlineFallbackContext::Initial,
+					&acquired,
+					false
+				)
+				.await
+			);
+			// A request that was already sent once this way answers 503 instead.
+			assert!(
+				!record_deadline_fallback(
+					&throttle,
+					&target,
+					"other",
+					&stats,
+					DeadlineFallbackContext::Upstream429Retry,
+					&timed_out(),
+					true
+				)
+				.await
+			);
+			assert_eq!(stats.throttle_wait_fail_open.load(Ordering::Relaxed), 3);
+			assert_eq!(
+				stats.throttle_429_retry_wait_timeouts.load(Ordering::Relaxed),
+				1
+			);
+
+			throttle
+				.record_fail_open_response(&target, reqwest::StatusCode::OK)
+				.await;
+			throttle
+				.record_fail_open_response(&target, reqwest::StatusCode::TOO_MANY_REQUESTS)
+				.await;
+			let states = throttle.states.lock().await;
+			let window = &states["reactive.example"].window;
+			assert_eq!(window.fail_open_sends, 3);
+			assert_eq!(window.sends, 3);
+			assert_eq!(window.fail_open_2xx, 1);
+			assert_eq!(window.fail_open_429, 1);
+		});
+	}
+
+	#[test]
 	fn host_throttle_fetches_image_after_cooldown() {
 		use std::io::Read as _;
 
@@ -11012,6 +11280,7 @@ mod network_policy_tests {
 		let config: ConfigFile =
 			serde_json::from_str(include_str!("../config.media-proxy.jiskey.dev.json")).unwrap();
 		let throttle = HostThrottle::new(config.host_throttle.as_ref().unwrap()).unwrap();
+		assert!(throttle.fail_open_on_wait_timeout);
 		let proactive = throttle
 			.proactive_hosts
 			.get("media.misskeyusercontent.com")

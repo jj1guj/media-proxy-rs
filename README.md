@@ -164,6 +164,8 @@ source cacheは要求元URLをキーに200レスポンスの本文を保存し�
 
 `recovery_drain_rate_per_second`を0より大きくすると、通常状態へ復帰した時点でキューに残っていたリクエストを一斉に送らず、この速さ（`recovery_drain_burst`件までのバースト）で順に送ります。キューが空になるまでは新しく来たリクエストも同じ順番に並びます。待機上限までに順番が来ない場合やキューが満杯の場合は、拒否せずにそのまま送信します。省略時の0では従来どおり一斉に送ります。`recovery_drain_burst`の既定値は5です。`host_throttle_window`の`drain_waited`はこのペースで送った件数、`drain_fail_open`は待ちきれずにそのまま送った件数です。
 
+`fail_open_on_wait_timeout`を`true`にすると、429による回復中に待機上限と期限直前の最終送信枠まで待っても送信できなかった要求を、503にせずそのまま上流へ送信します。初回、429後の再試行、接続再試行のいずれの待機にも適用し、staleの確認と回復待ちはこれまでどおり先に行います。送信した結果が429ならstaleがなければ502になります。同じクールダウン中に重ねて送らないよう、この送信は1つの要求につき1回までです。省略時の`false`では従来どおり503を返します。`host_throttle_window`の`fail_open_sends`はこの理由で送信した件数、`fail_open_2xx`・`fail_open_429`はその応答結果、`periodic_stats`の`throttle_wait_fail_open`は全ホストの件数です。
+
 上流が429を返した場合、Rangeリクエストを除いて、最初に期限切れレスポンスキャッシュを確認し、利用できなければクールダウンを待って1回だけ再試行します。`host_throttle`が無効な場合も`Retry-After`または既定のクールダウンを待機します。通常のキュー待機上限に達した場合もstaleを優先し、利用できなければリクエスト全体の残り期限まで待機を継続します。その待機にも入れない場合は、上流接続用の時間を残した範囲で、通常キューとは独立したホスト別1並列の最終送信枠を試します。最終送信枠も上流クールダウンを迂回しません。開始レートは設定上限とリアクティブレートの低い方に制限し、Shadowに有効サンプルが1,000件以上あり429エピソードを1回以上観測済みの場合は、さらにShadow安全レート以下へ制限します。
 
 60秒ごとの`periodic_stats`ログでは`upstream_429_rescue_attempts`、`upstream_429_retry_saved`、`upstream_429_stale_saved`、`upstream_429_unrescued`で429救済結果を確認できます。最終送信枠は`throttle_deadline_fallback_attempts`、`throttle_deadline_fallback_acquired`、`throttle_initial_wait_timeouts`、`throttle_429_retry_wait_timeouts`、`throttle_connect_retry_wait_timeouts`で、取得成功と待機段階別の失敗を確認できます。取得後の上流結果は`throttle_deadline_fallback_response_2xx`、`throttle_deadline_fallback_response_429`、`throttle_deadline_fallback_response_other`、`throttle_deadline_fallback_connect_timeout`、`throttle_deadline_fallback_body_error`、`throttle_deadline_fallback_request_deadline_exceeded`で確認できます。
@@ -309,7 +311,7 @@ source cache参照結果の`result`は`fresh`、`stale`、`miss`、`error`、書
 
 DNSキャッシュ結果の属性 `result` は `hit`、`stale`、`miss` の3種類です。
 上流429救済結果の属性`result`は`retry_success`、`stale`、`unrescued`の3種類です。
-最終送信枠結果の属性`result`は`acquired`、`initial_timeout`、`429_retry_timeout`、`connect_retry_timeout`の4種類です。
+最終送信枠結果の属性`result`は`acquired`、`initial_timeout`、`429_retry_timeout`、`connect_retry_timeout`、`fail_open`の5種類です。`fail_open`は待機できなかった要求を`fail_open_on_wait_timeout`によりそのまま送信した件数です。
 最終送信枠取得後の上流結果の属性`result`は`response_2xx`、`response_429`、`response_other`、`connect_timeout`、`body_error`、`request_deadline_exceeded`の6種類です。同じ上流送信について複数の結果は記録しません。
 
 `media_proxy_host_throttle_requests_total`、`media_proxy_host_throttle_wait_duration`、`media_proxy_upstream_429_rescue_outcomes_total`、`media_proxy_host_throttle_deadline_fallback_outcomes_total`には、宛先ホストを表す属性`host`を付けます。`host_throttle.proactive_hosts`または`host_throttle.observation_hosts`に指定したホストだけホスト名を使い、それ以外は`other`にまとめます。

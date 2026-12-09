@@ -3268,13 +3268,34 @@
                   },
                   "refId": "A"
                 }
+              },
+              {
+                "kind": "PanelQuery",
+                "spec": {
+                  "hidden": false,
+                  "query": {
+                    "datasource": {
+                      "name": "$prometheus"
+                    },
+                    "group": "prometheus",
+                    "kind": "DataQuery",
+                    "spec": {
+                      "editorMode": "code",
+                      "expr": "sum by (host) (rate(media_proxy_host_throttle_deadline_fallback_outcomes_total{result=\"fail_open\"}[5m]))",
+                      "legendFormat": "{{host}} fail_open (sent after wait timeout)",
+                      "range": true
+                    },
+                    "version": "v0"
+                  },
+                  "refId": "B"
+                }
               }
             ],
             "queryOptions": {},
             "transformations": []
           }
         },
-        "description": "Per-second rate of host throttle results: passed (sent without waiting), waited (sent after a throttle wait), rejected (the wait would exceed the limit). Hosts not listed in proactive_hosts or observation_hosts are grouped as \"other\".",
+        "description": "Per-second rate of host throttle results: passed (sent without waiting), waited (sent after a throttle wait), rejected (the wait would exceed the limit). Hosts not listed in proactive_hosts or observation_hosts are grouped as \"other\". fail_open: sent anyway after the wait budget ran out (fail_open_on_wait_timeout).",
         "id": 40,
         "links": [],
         "title": "Host throttle results by host",
