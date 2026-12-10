@@ -2325,7 +2325,13 @@ impl HostThrottle {
 				cf_ray = snapshot.cf_ray.as_deref().unwrap_or(""),
 				"host throttle cooldown activated"
 			);
-		} else if status.is_success() && state.recovering && was_throttled {
+		} else if status.is_success()
+			&& state.recovering
+			&& was_throttled
+			// A success during the cooldown comes from a request sent before the 429, so it
+			// says nothing about whether the host accepts requests again.
+			&& now >= state.cooldown_until
+		{
 			state.consecutive_429 = 0;
 			state.recovery_successes = state.recovery_successes.saturating_add(1);
 			if state.recovery_successes >= HOST_THROTTLE_RECOVERY_SUCCESSES {
@@ -10512,7 +10518,24 @@ mod network_policy_tests {
 				.await;
 			assert_eq!(throttle.rate_for(&target).await, Some(1.0));
 
+			// Late successes of requests sent before the 429 must not end the cooldown early.
 			for _ in 0..HOST_THROTTLE_RECOVERY_SUCCESSES {
+				throttle
+					.observe_response(&target, reqwest::StatusCode::OK, &headers, true)
+					.await;
+			}
+			assert_eq!(throttle.rate_for(&target).await, Some(1.0));
+			assert!(throttle.is_recovering(&target).await);
+
+			throttle
+				.states
+				.lock()
+				.await
+				.get_mut("adaptive.example")
+				.unwrap()
+				.cooldown_until = Instant::now();
+			for _ in 0..HOST_THROTTLE_RECOVERY_SUCCESSES {
+				assert!(throttle.is_recovering(&target).await);
 				throttle
 					.observe_response(&target, reqwest::StatusCode::OK, &headers, true)
 					.await;
