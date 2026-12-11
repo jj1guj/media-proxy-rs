@@ -254,7 +254,7 @@ struct HostThrottleConfig {
 	#[serde(default = "default_host_throttle_recovery_drain_burst")]
 	recovery_drain_burst: u32,
 	/// Send a request that could not get a send slot within its wait budget instead of
-	/// answering 503.
+	/// answering 503, unless the host is still in its 429 cooldown.
 	#[serde(default)]
 	fail_open_on_wait_timeout: bool,
 }
@@ -1048,15 +1048,25 @@ impl HostThrottle {
 		})
 	}
 
-	/// Counts a request sent without a send slot because its wait budget ran out.
-	async fn record_fail_open(&self, url: &reqwest::Url) {
+	/// Decides whether a request whose wait budget ran out is sent without a send slot,
+	/// and counts it if so. During a cooldown the host still answers 429, so sending
+	/// would only add load and prolong the recovery.
+	async fn try_fail_open(&self, url: &reqwest::Url) -> bool {
+		if !self.fail_open_on_wait_timeout {
+			return false;
+		}
 		let Some(host) = Self::host_key(url) else {
-			return;
+			return false;
 		};
 		let mut states = self.states.lock().await;
-		let state = self.state_for_host(&mut states, &host, Instant::now());
+		let now = Instant::now();
+		let state = self.state_for_host(&mut states, &host, now);
+		if now < state.cooldown_until {
+			return false;
+		}
 		state.window.sends = state.window.sends.saturating_add(1);
 		state.window.fail_open_sends = state.window.fail_open_sends.saturating_add(1);
+		true
 	}
 
 	async fn record_fail_open_response(&self, url: &reqwest::Url, status: reqwest::StatusCode) {
@@ -2472,9 +2482,8 @@ async fn record_deadline_fallback(
 	fallback: &Result<HostThrottlePermit, HostThrottleRejection>,
 	already_failed_open: bool,
 ) -> bool {
-	if fallback.is_err() && throttle.fail_open_on_wait_timeout && !already_failed_open {
+	if fallback.is_err() && !already_failed_open && throttle.try_fail_open(url).await {
 		stats.observe_deadline_fallback_fail_open(metric_host);
-		throttle.record_fail_open(url).await;
 		true
 	} else {
 		stats.observe_deadline_fallback(fallback, context, metric_host);
@@ -10868,6 +10877,53 @@ mod network_policy_tests {
 				1
 			);
 
+			// During a cooldown every path answers 503; once it is over, sending resumes.
+			let set_cooldown = |until: Instant| {
+				let throttle = &throttle;
+				async move {
+					throttle
+						.states
+						.lock()
+						.await
+						.get_mut("reactive.example")
+						.unwrap()
+						.cooldown_until = until;
+				}
+			};
+			set_cooldown(Instant::now() + Duration::from_secs(5)).await;
+			for context in contexts {
+				assert!(
+					!record_deadline_fallback(
+						&throttle,
+						&target,
+						"other",
+						&stats,
+						context,
+						&timed_out(),
+						false
+					)
+					.await
+				);
+			}
+			assert_eq!(stats.throttle_wait_fail_open.load(Ordering::Relaxed), 3);
+			assert_eq!(
+				stats.throttle_initial_wait_timeouts.load(Ordering::Relaxed),
+				1
+			);
+			set_cooldown(Instant::now()).await;
+			assert!(
+				record_deadline_fallback(
+					&throttle,
+					&target,
+					"other",
+					&stats,
+					DeadlineFallbackContext::Initial,
+					&timed_out(),
+					false
+				)
+				.await
+			);
+
 			throttle
 				.record_fail_open_response(&target, reqwest::StatusCode::OK)
 				.await;
@@ -10876,8 +10932,8 @@ mod network_policy_tests {
 				.await;
 			let states = throttle.states.lock().await;
 			let window = &states["reactive.example"].window;
-			assert_eq!(window.fail_open_sends, 3);
-			assert_eq!(window.sends, 3);
+			assert_eq!(window.fail_open_sends, 4);
+			assert_eq!(window.sends, 4);
 			assert_eq!(window.fail_open_2xx, 1);
 			assert_eq!(window.fail_open_429, 1);
 		});
