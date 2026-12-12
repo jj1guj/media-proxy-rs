@@ -55,11 +55,9 @@ fn decode_embedded_ico_png(
 		if !data.starts_with(b"\x89PNG\r\n\x1a\n") {
 			continue;
 		}
-		let dimensions = image::ImageReader::with_format(
-			std::io::Cursor::new(data),
-			image::ImageFormat::Png,
-		)
-		.into_dimensions();
+		let dimensions =
+			image::ImageReader::with_format(std::io::Cursor::new(data), image::ImageFormat::Png)
+				.into_dimensions();
 		if let Ok((width, height)) = dimensions {
 			if dimensions_allowed_for(max_decode_pixels, width as u64, height as u64) {
 				candidates.push((width as u64 * height as u64, data));
@@ -70,10 +68,8 @@ fn decode_embedded_ico_png(
 
 	let mut last_error = "no supported embedded PNG".to_owned();
 	for (_, data) in candidates {
-		let mut reader = image::ImageReader::with_format(
-			std::io::Cursor::new(data),
-			image::ImageFormat::Png,
-		);
+		let mut reader =
+			image::ImageReader::with_format(std::io::Cursor::new(data), image::ImageFormat::Png);
 		let mut limits = image::Limits::default();
 		limits.max_alloc = Some(max_alloc);
 		reader.limits(limits);
@@ -517,7 +513,8 @@ impl RequestContext {
 						fn decode_jxr(
 							src_bytes: &[u8],
 							max_decode_pixels: u64,
-						) -> Result<Result<DynamicImage, String>, jpegxr::JXRError> {
+						) -> Result<Result<DynamicImage, String>, jpegxr::JXRError>
+						{
 							use jpegxr::{ImageDecode, PixelInfo};
 							let mut decoder =
 								ImageDecode::with_reader(std::io::Cursor::new(src_bytes))?;
@@ -1215,14 +1212,10 @@ impl RequestContext {
 					match reader.decode() {
 						Ok(image) => Ok(image),
 						Err(error) if *codec == image::ImageFormat::Ico => {
-							decode_embedded_ico_png(
-								&self.src_bytes,
-								max_decode_pixels,
-								max_alloc,
-							)
-							.map_err(|fallback_error| {
-								format!("{error:?}; IcoPngFallback_{fallback_error}")
-							})
+							decode_embedded_ico_png(&self.src_bytes, max_decode_pixels, max_alloc)
+								.map_err(|fallback_error| {
+									format!("{error:?}; IcoPngFallback_{fallback_error}")
+								})
 						}
 						Err(error) => Err(format!("{error:?}")),
 					}
@@ -1566,9 +1559,13 @@ mod tests {
 		default_cache_ttl_secs, default_connect_timeout_ms, default_dns_cache_max_entries,
 		default_dns_negative_ttl_secs, default_dns_timeout_ms, default_dns_ttl_secs,
 		default_fetch_retry_delay_ms, default_inflight_buffer_budget, default_jpeg_quality,
-		default_max_concurrent_downloads, default_otlp_export_interval_ms,
-		default_otlp_service_name, default_passthrough_max_bytes, default_slow_log_ms,
-		default_webp_method, ConfigFile, FilterType, GlobalStats, PhaseTimings, RequestParams,
+		default_max_concurrent_downloads, default_negative_cache_404_ttl_secs,
+		default_negative_cache_410_ttl_secs, default_negative_cache_max_entries,
+		default_otlp_export_interval_ms, default_otlp_service_name, default_passthrough_max_bytes,
+		default_slow_log_ms, default_source_cache_capacity_bytes,
+		default_source_cache_entry_max_bytes, default_source_cache_path,
+		default_source_cache_stale_secs, default_source_cache_ttl_secs, default_webp_method,
+		ConfigFile, FilterType, GlobalStats, PhaseTimings, RequestParams,
 	};
 
 	fn png_chunk(ctype: &[u8; 4], data: &[u8]) -> Vec<u8> {
@@ -1643,7 +1640,8 @@ mod tests {
 		let mut enc = webp::AnimEncoder::new(4, 4, &conf);
 		let mut ts = 0;
 		for (img, d) in imgs.iter().zip(delays) {
-			enc.add_frame(image_to_frame(img, ts as i32).unwrap()).unwrap();
+			enc.add_frame(image_to_frame(img, ts as i32).unwrap())
+				.unwrap();
 			ts += d;
 		}
 		let mut buf = enc.encode();
@@ -1653,11 +1651,9 @@ mod tests {
 	#[test]
 	fn ico_with_non_rgba_png_uses_embedded_png_fallback() {
 		let ico = build_ico_with_grayscale_png();
-		let standard_decode = image::ImageReader::with_format(
-			std::io::Cursor::new(&ico),
-			image::ImageFormat::Ico,
-		)
-		.decode();
+		let standard_decode =
+			image::ImageReader::with_format(std::io::Cursor::new(&ico), image::ImageFormat::Ico)
+				.decode();
 		assert!(standard_decode.is_err());
 
 		let decoded = decode_embedded_ico_png(&ico, 4, 16).unwrap();
@@ -1881,6 +1877,9 @@ mod tests {
 				cache_max_bytes: default_cache_max_bytes(),
 				cache_entry_max_bytes: default_cache_entry_max_bytes(),
 				cache_ttl_secs: default_cache_ttl_secs(),
+				negative_cache_404_ttl_secs: default_negative_cache_404_ttl_secs(),
+				negative_cache_410_ttl_secs: default_negative_cache_410_ttl_secs(),
+				negative_cache_max_entries: default_negative_cache_max_entries(),
 				passthrough_max_bytes: default_passthrough_max_bytes(),
 				dns_negative_ttl_secs: default_dns_negative_ttl_secs(),
 				dns_timeout_ms: default_dns_timeout_ms(),
@@ -1892,7 +1891,15 @@ mod tests {
 				inflight_buffer_budget_bytes: default_inflight_buffer_budget(),
 				connect_timeout_ms: default_connect_timeout_ms(),
 				fetch_retry_delay_ms: default_fetch_retry_delay_ms(),
+				host_throttle: None,
+				connect_breaker: None,
 				cache_stale_max_secs: default_cache_stale_max_secs(),
+				enable_source_cache: false,
+				source_cache_path: default_source_cache_path(),
+				source_cache_capacity_bytes: default_source_cache_capacity_bytes(),
+				source_cache_entry_max_bytes: default_source_cache_entry_max_bytes(),
+				source_cache_ttl_secs: default_source_cache_ttl_secs(),
+				source_cache_stale_secs: default_source_cache_stale_secs(),
 				otlp_metrics_endpoint: None,
 				otlp_export_interval_ms: default_otlp_export_interval_ms(),
 				otlp_service_name: default_otlp_service_name(),
@@ -1922,8 +1929,11 @@ mod tests {
 			},
 			is_static_path: false,
 			global_stats: std::sync::Arc::new(GlobalStats::new()),
+			source_cache: None,
+			stale_source: None,
 		}
 	}
+
 	fn make_frame() -> Result<image::Frame, image::ImageError> {
 		let img = image::RgbaImage::from_pixel(1, 1, image::Rgba([255, 0, 0, 255]));
 		Ok(image::Frame::from_parts(

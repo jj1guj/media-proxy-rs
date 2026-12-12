@@ -7,6 +7,9 @@ use indexmap::IndexMap;
 use sha2::{Digest, Sha256};
 use tokio::sync::broadcast;
 
+const EVICTION_HISTORY_MAX_ENTRIES: usize = 65_536;
+const EVICTION_HISTORY_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// キャッシュキー: 正規化URL + 画像系パラメータ + avif 有無。
 /// fallback はキーに含めない(結果に影響しないため)。
 #[derive(Clone, Debug, Hash, Eq, PartialEq)]
@@ -20,7 +23,7 @@ pub struct CacheKey {
 	pub accept_avif: bool,
 }
 impl CacheKey {
-	pub fn fingerprint(&self) -> String {
+	fn fingerprint_digest(&self) -> [u8; 16] {
 		let mut input = Vec::with_capacity(8 + self.url.len() + 6);
 		input.extend_from_slice(&(self.url.len() as u64).to_be_bytes());
 		input.extend_from_slice(self.url.as_bytes());
@@ -32,7 +35,17 @@ impl CacheKey {
 			self.badge as u8,
 			self.accept_avif as u8,
 		]);
-		fingerprint_bytes(&input)
+		let digest = Sha256::digest(&input);
+		let mut fingerprint = [0; 16];
+		fingerprint.copy_from_slice(&digest[..16]);
+		fingerprint
+	}
+
+	pub fn fingerprint(&self) -> String {
+		self.fingerprint_digest()
+			.iter()
+			.map(|byte| format!("{:02x}", byte))
+			.collect()
 	}
 }
 
@@ -91,6 +104,8 @@ pub enum CacheResult {
 	Hit,
 	Miss,
 	Joined,
+	Negative,
+	Evicted,
 	/// キャッシュ無効、または Range リクエスト等でキャッシュ対象外。
 	Bypass,
 	/// TTL切れのstaleエントリをフェッチ失敗時に返した。
@@ -102,6 +117,8 @@ impl std::fmt::Display for CacheResult {
 			CacheResult::Hit => write!(f, "hit"),
 			CacheResult::Miss => write!(f, "miss"),
 			CacheResult::Joined => write!(f, "joined"),
+			CacheResult::Negative => write!(f, "negative"),
+			CacheResult::Evicted => write!(f, "evicted"),
 			CacheResult::Bypass => write!(f, "bypass"),
 			CacheResult::Stale => write!(f, "stale"),
 		}
@@ -115,6 +132,8 @@ pub struct ResponseCache {
 	entries: Mutex<LruInner>,
 	/// singleflight: 処理中のキーに対する broadcast sender。
 	inflight: Mutex<HashMap<CacheKey, broadcast::Sender<Option<CacheEntry>>>>,
+	/// 容量追い出し後の再アクセスを識別する、本文を持たないキー指紋履歴。
+	evicted_keys: Mutex<IndexMap<[u8; 16], Instant>>,
 	capacity_evictions: AtomicU64,
 	expired_evictions: AtomicU64,
 	capacity_evictions_total: AtomicU64,
@@ -135,6 +154,7 @@ impl ResponseCache {
 				total_bytes: 0,
 			}),
 			inflight: Mutex::new(HashMap::new()),
+			evicted_keys: Mutex::new(IndexMap::new()),
 			capacity_evictions: AtomicU64::new(0),
 			expired_evictions: AtomicU64::new(0),
 			capacity_evictions_total: AtomicU64::new(0),
@@ -188,6 +208,19 @@ impl ResponseCache {
 		None
 	}
 
+	pub fn has_stale(&self, key: &CacheKey) -> bool {
+		if !self.config.enabled || self.config.stale_max.is_zero() {
+			return false;
+		}
+		let Ok(inner) = self.entries.lock() else {
+			return false;
+		};
+		inner.map.get(key).is_some_and(|entry| {
+			let age = entry.created_at.elapsed();
+			age >= self.config.ttl && age < self.config.ttl + self.config.stale_max
+		})
+	}
+
 	/// エントリをキャッシュに格納する。
 	pub fn put(&self, key: CacheKey, entry: CacheEntry) -> bool {
 		if !self.config.enabled {
@@ -202,6 +235,9 @@ impl ResponseCache {
 		let Ok(mut inner) = self.entries.lock() else {
 			return false;
 		};
+		if let Ok(mut evicted_keys) = self.evicted_keys.lock() {
+			evicted_keys.shift_remove(&key.fingerprint_digest());
+		}
 		// 既存エントリがあれば削除してサイズ回収
 		if let Some(old) = inner.map.shift_remove(&key) {
 			inner.total_bytes = inner.total_bytes.saturating_sub(old.size);
@@ -221,8 +257,9 @@ impl ResponseCache {
 		}
 		// 容量に収まるまで先頭(最古)から追い出し
 		while inner.total_bytes + entry.size > self.config.max_bytes && !inner.map.is_empty() {
-			if let Some((_, evicted)) = inner.map.shift_remove_index(0) {
+			if let Some((evicted_key, evicted)) = inner.map.shift_remove_index(0) {
 				inner.total_bytes = inner.total_bytes.saturating_sub(evicted.size);
+				self.record_capacity_eviction(&evicted_key);
 				self.capacity_evictions.fetch_add(1, Ordering::Relaxed);
 				self.capacity_evictions_total
 					.fetch_add(1, Ordering::Relaxed);
@@ -230,6 +267,39 @@ impl ResponseCache {
 		}
 		inner.total_bytes += entry.size;
 		inner.map.insert(key, entry);
+		true
+	}
+
+	fn record_capacity_eviction(&self, key: &CacheKey) {
+		let Ok(mut evicted_keys) = self.evicted_keys.lock() else {
+			return;
+		};
+		let fingerprint = key.fingerprint_digest();
+		evicted_keys.shift_remove(&fingerprint);
+		while evicted_keys.len() >= EVICTION_HISTORY_MAX_ENTRIES {
+			evicted_keys.shift_remove_index(0);
+		}
+		evicted_keys.insert(fingerprint, Instant::now());
+	}
+
+	pub fn was_capacity_evicted(&self, key: &CacheKey) -> bool {
+		if !self.config.enabled {
+			return false;
+		}
+		let Ok(mut evicted_keys) = self.evicted_keys.lock() else {
+			return false;
+		};
+		let fingerprint = key.fingerprint_digest();
+		let Some(evicted_at) = evicted_keys.get(&fingerprint).copied() else {
+			return false;
+		};
+		if evicted_at.elapsed() >= EVICTION_HISTORY_TTL {
+			evicted_keys.shift_remove(&fingerprint);
+			return false;
+		}
+		let from = evicted_keys.get_index_of(&fingerprint).unwrap();
+		let to = evicted_keys.len() - 1;
+		evicted_keys.move_index(from, to);
 		true
 	}
 
@@ -324,5 +394,121 @@ impl Drop for FlightGuard {
 				inflight.remove(&self.key);
 			}
 		}
+	}
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NegativeEntry {
+	pub status: u16,
+	expires_at: Instant,
+}
+
+pub struct NegativeCacheConfig {
+	pub enabled: bool,
+	pub max_entries: usize,
+	pub not_found_ttl: Duration,
+	pub gone_ttl: Duration,
+}
+
+pub struct NegativeCache {
+	config: NegativeCacheConfig,
+	entries: Mutex<IndexMap<String, NegativeEntry>>,
+}
+
+impl NegativeCache {
+	pub fn new(config: NegativeCacheConfig) -> Self {
+		Self {
+			config,
+			entries: Mutex::new(IndexMap::new()),
+		}
+	}
+
+	pub fn get(&self, url: &str) -> Option<NegativeEntry> {
+		if !self.config.enabled {
+			return None;
+		}
+		let mut entries = self.entries.lock().ok()?;
+		let entry = *entries.get(url)?;
+		if Instant::now() >= entry.expires_at {
+			entries.shift_remove(url);
+			return None;
+		}
+		let from = entries.get_index_of(url)?;
+		let to = entries.len() - 1;
+		entries.move_index(from, to);
+		Some(entry)
+	}
+
+	pub fn put(&self, url: String, status: u16) -> bool {
+		if !self.config.enabled || self.config.max_entries == 0 {
+			return false;
+		}
+		let ttl = match status {
+			404 => self.config.not_found_ttl,
+			410 => self.config.gone_ttl,
+			_ => return false,
+		};
+		if ttl.is_zero() {
+			return false;
+		}
+		let Ok(mut entries) = self.entries.lock() else {
+			return false;
+		};
+		entries.shift_remove(&url);
+		while entries.len() >= self.config.max_entries {
+			entries.shift_remove_index(0);
+		}
+		entries.insert(
+			url,
+			NegativeEntry {
+				status,
+				expires_at: Instant::now() + ttl,
+			},
+		);
+		true
+	}
+
+	pub fn len(&self) -> usize {
+		self.entries
+			.lock()
+			.map(|entries| entries.len())
+			.unwrap_or(0)
+	}
+}
+
+#[cfg(test)]
+mod negative_cache_tests {
+	use super::*;
+
+	#[test]
+	fn caches_only_404_and_410_with_status_specific_ttl() {
+		let cache = NegativeCache::new(NegativeCacheConfig {
+			enabled: true,
+			max_entries: 4,
+			not_found_ttl: Duration::ZERO,
+			gone_ttl: Duration::from_secs(60),
+		});
+		assert!(!cache.put("https://example.com/404".into(), 404));
+		assert!(cache.put("https://example.com/410".into(), 410));
+		assert!(!cache.put("https://example.com/429".into(), 429));
+		assert!(cache.get("https://example.com/404").is_none());
+		assert_eq!(cache.get("https://example.com/410").unwrap().status, 410);
+	}
+
+	#[test]
+	fn evicts_least_recently_used_entry_at_capacity() {
+		let cache = NegativeCache::new(NegativeCacheConfig {
+			enabled: true,
+			max_entries: 2,
+			not_found_ttl: Duration::from_secs(60),
+			gone_ttl: Duration::from_secs(60),
+		});
+		assert!(cache.put("https://example.com/a".into(), 404));
+		assert!(cache.put("https://example.com/b".into(), 404));
+		assert!(cache.get("https://example.com/a").is_some());
+		assert!(cache.put("https://example.com/c".into(), 404));
+		assert!(cache.get("https://example.com/b").is_none());
+		assert!(cache.get("https://example.com/a").is_some());
+		assert!(cache.get("https://example.com/c").is_some());
 	}
 }

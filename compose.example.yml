@@ -1,15 +1,30 @@
 services:
   server:
     build: .
+    image: media-proxy-rs-server
     restart: always
     environment:
       MEDIA_PROXY_CONFIG_PATH: /config/config.json
     volumes:
       - ./config/:/config:Z
+      - source-cache:/var/cache/media-proxy/source
+      - proactive-state:/var/lib/media-proxy
     ports:
       - "80:12766"
     depends_on:
-      - alloy
+      alloy:
+        condition: service_started
+      source-cache-init:
+        condition: service_completed_successfully
+
+  source-cache-init:
+    image: media-proxy-rs-server
+    pull_policy: never
+    user: "0:0"
+    entrypoint: ["chown", "852:852", "/var/cache/media-proxy/source", "/var/lib/media-proxy"]
+    volumes:
+      - source-cache:/var/cache/media-proxy/source
+      - proactive-state:/var/lib/media-proxy
 
   alloy:
     image: grafana/alloy:v1.12.2
@@ -31,3 +46,5 @@ services:
 
 volumes:
   alloy-data:
+  source-cache:
+  proactive-state:

@@ -15,14 +15,14 @@ avif-decoder = ["dep:avif-decoder_dep", "dep:mp4parse", "dep:dav1d"]
 [dependencies]
 tokio-stream = "0.1"
 axum = { version = "^0.8", features = ["http2"] }
-tokio = { version = "1.53", features = ["rt-multi-thread", "signal"] }
+tokio = { version = "1.53", features = ["rt-multi-thread", "signal", "fs", "io-util"] }
 tokio-util = { version = "0.7.19", features = ["io"] }
 futures = "0.3"
 futures-util = { version = "0.3", default-features = false, features = [
     "sink",
     "std",
 ] }
-headers = "^0.4.1"
+foyer = { version = "=0.22.6", features = ["serde"] }
 serde = { version = "^1.0.229", features = ["derive"] }
 serde_json = "1"
 reqwest = { version = "0.13", default-features = false, features = [
@@ -40,8 +40,10 @@ resvg = { version = "0.48", features = [
     "raster-images",
 ] }
 rexif = "0.7"
+# No code uses this crate; it exists to enable the AVIF decoding features of `image`
+# (avif-native, nasm). cargo reports it as unused, but removing it breaks AVIF decoding.
 avif-decoder_dep = { path = "./avif-decoder_dep", optional = true }
-chrono = "0.4"
+httpdate = "1"
 fast_image_resize = "6.1"
 jxl-oxide = { version = "0.12.6", features = ["image", "lcms2"] }
 jpeg2k = { version = "0.10.1", default-features = false, features = [

@@ -1,11 +1,11 @@
 use core::str;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error as _;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use std::{io::Write, net::SocketAddr, pin::Pin, str::FromStr, sync::Arc};
 
 use axum::{http::HeaderMap, response::IntoResponse, Router};
@@ -16,25 +16,2472 @@ use opentelemetry::KeyValue;
 use opentelemetry_otlp::{Protocol, WithExportConfig};
 use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{RwLock, Semaphore};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, OwnedSemaphorePermit, RwLock, Semaphore};
 use tokio_stream::StreamExt;
 
 #[cfg(feature = "avif-decoder")]
 mod avif_seq;
 mod browsersafe;
 mod cache;
+mod connect_breaker;
 mod image_test;
 mod img;
 mod mng;
+mod source_cache;
 mod ssrf;
 mod svg;
 
 use cache::{CacheKey, CacheResult, ResponseCache};
 
+const HOST_THROTTLE_FALLBACK_COOLDOWN: Duration = Duration::from_secs(5);
+const METRIC_HOST_OTHER: &str = "other";
+const HOST_THROTTLE_DRAIN_MARGIN: Duration = Duration::from_millis(50);
+const HOST_THROTTLE_MAX_COOLDOWN: Duration = Duration::from_secs(60);
+const HOST_THROTTLE_IDLE_TTL: Duration = Duration::from_secs(60 * 60);
+const HOST_THROTTLE_RECOVERY_SUCCESSES: u32 = 3;
+
+fn default_host_throttle_queue_capacity() -> usize {
+	64
+}
+
+fn default_host_throttle_recovery_drain_burst() -> u32 {
+	5
+}
+
+fn default_host_throttle_observation_interval_ms() -> u64 {
+	10_000
+}
+
+const PROACTIVE_SHADOW_MIN_UTILIZATION: f64 = 0.8;
+const PROACTIVE_SHADOW_UNSAFE_RATE_MARGIN: f64 = 0.9;
+const PROACTIVE_SHADOW_REQUIRED_QUALIFIED_WINDOWS: u32 = 3;
+const PROACTIVE_SHADOW_FALLBACK_MIN_QUALIFIED_SAMPLES: u64 = 1_000;
+
+fn default_proactive_target_reject_ratio() -> f64 {
+	0.01
+}
+
+fn default_proactive_burst_recovery_quiet_period_secs() -> u64 {
+	21_600
+}
+
+fn default_proactive_rate_recovery_quiet_period_secs() -> u64 {
+	86_400
+}
+
+fn default_proactive_recovery_min_samples() -> u64 {
+	1_000
+}
+
+fn default_proactive_burst_increase_step() -> u32 {
+	1
+}
+
+fn default_proactive_estimated_limit_increase_step() -> f64 {
+	0.05
+}
+
+fn default_proactive_rate_probe_observation_secs() -> u64 {
+	3_600
+}
+
+fn default_proactive_burst_decrease_observation_secs() -> u64 {
+	1_800
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+struct Wait429Config {
+	window_secs: u64,
+	min_samples: u64,
+	max_ratio: f64,
+	consecutive_threshold: u64,
+	pause_secs: u64,
+}
+
+impl Default for Wait429Config {
+	fn default() -> Self {
+		Self {
+			window_secs: 300,
+			min_samples: 20,
+			max_ratio: 0.05,
+			consecutive_threshold: 3,
+			pause_secs: 300,
+		}
+	}
+}
+
+struct WaitResponseBucket {
+	started: Instant,
+	responses: u64,
+	rate_limited: u64,
+}
+
+#[derive(Default)]
+struct Wait429State {
+	buckets: VecDeque<WaitResponseBucket>,
+	consecutive: u64,
+	paused_until: Option<Instant>,
+}
+
+impl Wait429State {
+	fn counts(&self, now: Instant, config: &Wait429Config) -> (u64, u64) {
+		self.buckets
+			.iter()
+			.filter(|bucket| {
+				now.saturating_duration_since(bucket.started)
+					< Duration::from_secs(config.window_secs)
+			})
+			.fold((0_u64, 0_u64), |(responses, rate_limited), bucket| {
+				(
+					responses.saturating_add(bucket.responses),
+					rate_limited.saturating_add(bucket.rate_limited),
+				)
+			})
+	}
+
+	fn observe(&mut self, status: reqwest::StatusCode, now: Instant, config: &Wait429Config) {
+		while self.buckets.front().is_some_and(|bucket| {
+			now.saturating_duration_since(bucket.started) >= Duration::from_secs(config.window_secs)
+		}) {
+			self.buckets.pop_front();
+		}
+		if self.buckets.is_empty() {
+			self.consecutive = 0;
+		}
+		let rate_limited = status == reqwest::StatusCode::TOO_MANY_REQUESTS;
+		if self.buckets.back().is_none_or(|bucket| {
+			now.saturating_duration_since(bucket.started) >= Duration::from_secs(1)
+		}) {
+			self.buckets.push_back(WaitResponseBucket {
+				started: now,
+				responses: 0,
+				rate_limited: 0,
+			});
+		}
+		let bucket = self.buckets.back_mut().unwrap();
+		bucket.responses = bucket.responses.saturating_add(1);
+		bucket.rate_limited = bucket.rate_limited.saturating_add(u64::from(rate_limited));
+		self.consecutive = if rate_limited {
+			self.consecutive.saturating_add(1)
+		} else {
+			0
+		};
+		let (responses, limited) = self.counts(now, config);
+		if rate_limited
+			&& ((responses >= config.min_samples
+				&& limited as f64 / responses as f64 >= config.max_ratio)
+				|| self.consecutive >= config.consecutive_threshold)
+		{
+			self.paused_until = Some(now + Duration::from_secs(config.pause_secs));
+		}
+	}
+
+	fn pause_remaining(&self, now: Instant) -> Duration {
+		self.paused_until
+			.map_or(Duration::ZERO, |until| until.saturating_duration_since(now))
+	}
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct SavedWait429State {
+	buckets: VecDeque<(Duration, u64, u64)>,
+	consecutive: u64,
+	pause_remaining: Duration,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ProactiveHostConfig {
+	initial_requests_per_second: f64,
+	#[serde(default)]
+	initial_estimated_limit: Option<f64>,
+	min_requests_per_second: f64,
+	max_requests_per_second: f64,
+	burst: u32,
+	decrease_factor: f64,
+	increase_step: f64,
+	increase_interval_secs: u64,
+	quiet_period_secs: u64,
+	#[serde(default = "default_proactive_target_reject_ratio")]
+	target_reject_ratio: f64,
+	#[serde(default = "default_proactive_burst_recovery_quiet_period_secs")]
+	burst_recovery_quiet_period_secs: u64,
+	#[serde(default = "default_proactive_rate_recovery_quiet_period_secs")]
+	rate_recovery_quiet_period_secs: u64,
+	#[serde(default = "default_proactive_recovery_min_samples")]
+	recovery_min_samples: u64,
+	#[serde(default = "default_proactive_burst_increase_step")]
+	burst_increase_step: u32,
+	#[serde(default = "default_proactive_burst_decrease_observation_secs")]
+	burst_decrease_observation_secs: u64,
+	#[serde(default = "default_proactive_estimated_limit_increase_step")]
+	estimated_limit_increase_step: f64,
+	#[serde(default = "default_proactive_rate_probe_observation_secs")]
+	rate_probe_observation_secs: u64,
+	#[serde(default = "default_proactive_recovery_min_samples")]
+	rate_probe_min_samples: u64,
+	#[serde(default)]
+	wait_429: Wait429Config,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct HostThrottleConfig {
+	requests_per_second: f64,
+	burst: u32,
+	max_wait_ms: u64,
+	max_hosts: usize,
+	#[serde(default = "default_host_throttle_queue_capacity")]
+	queue_capacity: usize,
+	#[serde(default)]
+	observation_hosts: Vec<String>,
+	#[serde(default = "default_host_throttle_observation_interval_ms")]
+	observation_interval_ms: u64,
+	#[serde(default)]
+	proactive_hosts: HashMap<String, ProactiveHostConfig>,
+	#[serde(default)]
+	proactive_state_path: Option<PathBuf>,
+	/// Pace for releasing requests queued during 429 recovery once it ends; 0 disables pacing.
+	#[serde(default)]
+	recovery_drain_rate_per_second: f64,
+	#[serde(default = "default_host_throttle_recovery_drain_burst")]
+	recovery_drain_burst: u32,
+	/// Send a request that could not get a send slot within its wait budget instead of
+	/// answering 503, unless the host is still in its 429 cooldown.
+	#[serde(default)]
+	fail_open_on_wait_timeout: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ProactiveStateFile {
+	version: u32,
+	hosts: HashMap<String, SavedProactiveState>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SavedRateProbeObservation {
+	elapsed: Option<Duration>,
+	initial_sample_count: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SavedProactiveState {
+	rate_per_second: f64,
+	estimated_limit: f64,
+	learned_burst: u32,
+	sample_count: u64,
+	qualified_sample_count: u64,
+	qualified_windows_since_increase: u32,
+	rate_limit_episodes: u64,
+	burst_samples: VecDeque<u32>,
+	recovery_sample_count: u64,
+	recovery_rejected: u64,
+	recovery_constrained_2xx: u64,
+	stable_elapsed: Duration,
+	burst_blocking_429_elapsed: Duration,
+	rate_blocking_429_elapsed: Duration,
+	increase_elapsed: Duration,
+	burst_adjustment_elapsed: Duration,
+	cooldown_remaining: Duration,
+	#[serde(default)]
+	wait_429: Option<SavedWait429State>,
+	#[serde(default)]
+	rate_probe: Option<SavedRateProbeObservation>,
+	#[serde(default)]
+	burst_low_target_elapsed: Option<Duration>,
+}
+
+impl SavedProactiveState {
+	fn capture(shadow: &ProactiveShadowState, now: Instant) -> Self {
+		Self {
+			rate_per_second: shadow.rate_per_second,
+			estimated_limit: shadow.estimated_limit,
+			learned_burst: shadow.learned_burst,
+			sample_count: shadow.sample_count,
+			qualified_sample_count: shadow.qualified_sample_count,
+			qualified_windows_since_increase: shadow.qualified_windows_since_increase,
+			rate_limit_episodes: shadow.rate_limit_episodes,
+			burst_samples: shadow.burst_samples.clone(),
+			recovery_sample_count: shadow.recovery_sample_count,
+			recovery_rejected: shadow.recovery_rejected,
+			recovery_constrained_2xx: shadow.recovery_constrained_2xx,
+			stable_elapsed: now.saturating_duration_since(shadow.stable_since),
+			burst_blocking_429_elapsed: now
+				.saturating_duration_since(shadow.last_burst_blocking_429),
+			rate_blocking_429_elapsed: now.saturating_duration_since(shadow.last_rate_blocking_429),
+			increase_elapsed: now.saturating_duration_since(shadow.last_increase),
+			burst_adjustment_elapsed: now.saturating_duration_since(shadow.last_burst_adjustment),
+			cooldown_remaining: shadow.cooldown_until.saturating_duration_since(now),
+			burst_low_target_elapsed: shadow
+				.burst_low_target_since
+				.map(|since| now.saturating_duration_since(since)),
+			rate_probe: shadow
+				.rate_probe
+				.as_ref()
+				.map(|probe| SavedRateProbeObservation {
+					elapsed: probe
+						.started
+						.map(|started| now.saturating_duration_since(started)),
+					initial_sample_count: probe.initial_sample_count,
+				}),
+			wait_429: Some(SavedWait429State {
+				buckets: shadow
+					.wait_429
+					.buckets
+					.iter()
+					.map(|bucket| {
+						(
+							now.saturating_duration_since(bucket.started),
+							bucket.responses,
+							bucket.rate_limited,
+						)
+					})
+					.collect(),
+				consecutive: shadow.wait_429.consecutive,
+				pause_remaining: shadow.wait_429.pause_remaining(now),
+			}),
+		}
+	}
+
+	fn restore(self, shadow: &mut ProactiveShadowState, now: Instant, wait_config: &Wait429Config) {
+		shadow.rate_per_second = self.rate_per_second;
+		shadow.estimated_limit = self.estimated_limit;
+		shadow.learned_burst = self.learned_burst;
+		shadow.tokens = 0.0;
+		shadow.sample_count = self.sample_count;
+		shadow.qualified_sample_count = self.qualified_sample_count;
+		shadow.qualified_windows_since_increase = self.qualified_windows_since_increase;
+		shadow.rate_limit_episodes = self.rate_limit_episodes;
+		shadow.burst_samples = self.burst_samples;
+		shadow.recovery_sample_count = self.recovery_sample_count;
+		shadow.recovery_rejected = self.recovery_rejected;
+		shadow.recovery_constrained_2xx = self.recovery_constrained_2xx;
+		shadow.stable_since = now.checked_sub(self.stable_elapsed).unwrap_or(now);
+		shadow.last_burst_blocking_429 = now
+			.checked_sub(self.burst_blocking_429_elapsed)
+			.unwrap_or(now);
+		shadow.last_rate_blocking_429 = now
+			.checked_sub(self.rate_blocking_429_elapsed)
+			.unwrap_or(now);
+		shadow.last_increase = now.checked_sub(self.increase_elapsed).unwrap_or(now);
+		shadow.last_burst_adjustment = now
+			.checked_sub(self.burst_adjustment_elapsed)
+			.unwrap_or(now);
+		shadow.cooldown_until = now.checked_add(self.cooldown_remaining).unwrap_or(now);
+		shadow.burst_low_target_since = self
+			.burst_low_target_elapsed
+			.and_then(|elapsed| now.checked_sub(elapsed));
+		shadow.rate_probe = self.rate_probe.map(|probe| RateProbeObservation {
+			started: probe.elapsed.and_then(|elapsed| now.checked_sub(elapsed)),
+			initial_sample_count: probe.initial_sample_count,
+		});
+		if let Some(saved) = self.wait_429 {
+			shadow.wait_429.buckets = saved
+				.buckets
+				.into_iter()
+				.filter(|(age, _, _)| *age < Duration::from_secs(wait_config.window_secs))
+				.filter_map(|(age, responses, rate_limited)| {
+					now.checked_sub(age).map(|started| WaitResponseBucket {
+						started,
+						responses,
+						rate_limited,
+					})
+				})
+				.collect();
+			shadow.wait_429.consecutive = if shadow.wait_429.buckets.is_empty() {
+				0
+			} else {
+				saved.consecutive
+			};
+			shadow.wait_429.paused_until = now.checked_add(
+				saved
+					.pause_remaining
+					.min(Duration::from_secs(wait_config.pause_secs)),
+			);
+		} else {
+			shadow.last_rate_blocking_429 = shadow.last_burst_blocking_429;
+			shadow.wait_429 = Wait429State::default();
+		}
+	}
+}
+
+#[derive(Default)]
+struct HostThrottleWindow {
+	sends: u64,
+	responses_2xx: u64,
+	responses_429: u64,
+	responses_other: u64,
+	throttled: u64,
+	rejected: u64,
+	wait_ms: u64,
+	queue_peak: usize,
+	shadow_passed: u64,
+	shadow_passed_2xx: u64,
+	shadow_waited: u64,
+	shadow_waited_2xx: u64,
+	shadow_rejected: u64,
+	shadow_rejected_2xx: u64,
+	shadow_wait_ms: u64,
+	shadow_queue_peak: usize,
+	shadow_passed_responses: u64,
+	shadow_waited_responses: u64,
+	shadow_rejected_responses: u64,
+	shadow_passed_429: u64,
+	shadow_waited_429: u64,
+	shadow_rejected_429: u64,
+	stale_instead_of_wait: u64,
+	stale_instead_of_reject: u64,
+	stale_instead_of_cooldown: u64,
+	drain_waited: u64,
+	drain_fail_open: u64,
+	fail_open_sends: u64,
+	fail_open_2xx: u64,
+	fail_open_429: u64,
+}
+
+struct RateProbeObservation {
+	started: Option<Instant>,
+	initial_sample_count: u64,
+}
+
+impl RateProbeObservation {
+	fn ready(&self, now: Instant, sample_count: u64, config: &ProactiveHostConfig) -> bool {
+		self.started.is_some_and(|started| {
+			now.saturating_duration_since(started)
+				>= Duration::from_secs(config.rate_probe_observation_secs)
+				&& sample_count.saturating_sub(self.initial_sample_count)
+					>= config.rate_probe_min_samples
+		})
+	}
+}
+
+struct ProactiveShadowState {
+	rate_per_second: f64,
+	estimated_limit: f64,
+	learned_burst: u32,
+	tokens: f64,
+	last_refill: Instant,
+	stable_since: Instant,
+	last_burst_blocking_429: Instant,
+	last_rate_blocking_429: Instant,
+	cooldown_until: Instant,
+	last_increase: Instant,
+	last_burst_adjustment: Instant,
+	sample_count: u64,
+	qualified_sample_count: u64,
+	qualified_windows_since_increase: u32,
+	rate_limit_episodes: u64,
+	burst_bucket_started: Instant,
+	burst_bucket_count: u32,
+	burst_samples: VecDeque<u32>,
+	recovery_sample_count: u64,
+	recovery_rejected: u64,
+	recovery_constrained_2xx: u64,
+	last_recovery_log: Option<Instant>,
+	wait_429: Wait429State,
+	rate_probe: Option<RateProbeObservation>,
+	burst_low_target_since: Option<Instant>,
+}
+
+struct HostThrottleState {
+	tokens: f64,
+	rate_per_second: f64,
+	last_refill: Instant,
+	cooldown_until: Instant,
+	consecutive_429: u32,
+	recovery_successes: u32,
+	last_seen: Instant,
+	recovering: bool,
+	/// Requests queued during recovery are still being released at the drain pace.
+	draining: bool,
+	drain_tokens: f64,
+	drain_last_refill: Instant,
+	gate: Arc<AsyncMutex<()>>,
+	queue_slots: Arc<Semaphore>,
+	deadline_slots: Arc<Semaphore>,
+	deadline_last_send: Option<Instant>,
+	window: HostThrottleWindow,
+	proactive_shadow: Option<ProactiveShadowState>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProactiveShadowDecision {
+	Pass,
+	Wait,
+	Reject,
+}
+
+struct HostThrottlePermit {
+	waited: Duration,
+	throttled: bool,
+	shadow_decision: Option<ProactiveShadowDecision>,
+	prefer_stale: bool,
+	_gate: Option<OwnedMutexGuard<()>>,
+	_deadline_slot: Option<OwnedSemaphorePermit>,
+}
+
+#[derive(Debug)]
+struct HostThrottleRejection {
+	waited: Duration,
+	retry_after: Duration,
+	shadow_decision: Option<ProactiveShadowDecision>,
+}
+
+#[derive(Clone, Copy)]
+enum DeadlineFallbackContext {
+	Initial,
+	Upstream429Retry,
+	ConnectRetry,
+}
+
+impl DeadlineFallbackContext {
+	fn timeout_result(self) -> &'static str {
+		match self {
+			Self::Initial => "initial_timeout",
+			Self::Upstream429Retry => "429_retry_timeout",
+			Self::ConnectRetry => "connect_retry_timeout",
+		}
+	}
+}
+
+struct HostThrottle {
+	max_rate_per_second: f64,
+	min_rate_per_second: f64,
+	burst: f64,
+	max_wait: Duration,
+	max_hosts: usize,
+	queue_capacity: usize,
+	recovery_drain_rate_per_second: f64,
+	recovery_drain_burst: f64,
+	fail_open_on_wait_timeout: bool,
+	observation_hosts: HashSet<String>,
+	observation_interval: Duration,
+	proactive_hosts: HashMap<String, ProactiveHostConfig>,
+	states: AsyncMutex<HashMap<String, HostThrottleState>>,
+	proactive_state_path: Option<PathBuf>,
+	persistence_lock: AsyncMutex<()>,
+}
+
+struct HostThrottleObservation {
+	host: String,
+	sends: u64,
+	responses_2xx: u64,
+	responses_429: u64,
+	responses_other: u64,
+	throttled: u64,
+	rejected: u64,
+	wait_ms: u64,
+	queue_depth: usize,
+	queue_peak: usize,
+	rate_per_second: f64,
+	tokens: f64,
+	cooldown_remaining_ms: u64,
+	recovering: bool,
+	shadow_enabled: bool,
+	shadow_passed: u64,
+	shadow_passed_2xx: u64,
+	shadow_waited: u64,
+	shadow_waited_2xx: u64,
+	shadow_rejected: u64,
+	shadow_rejected_2xx: u64,
+	shadow_wait_ms: u64,
+	shadow_queue_peak: usize,
+	shadow_rate_per_second: f64,
+	shadow_tokens: f64,
+	shadow_passed_responses: u64,
+	shadow_waited_responses: u64,
+	shadow_rejected_responses: u64,
+	shadow_passed_429: u64,
+	shadow_waited_429: u64,
+	shadow_rejected_429: u64,
+	stale_instead_of_wait: u64,
+	stale_instead_of_reject: u64,
+	stale_instead_of_cooldown: u64,
+	drain_waited: u64,
+	drain_fail_open: u64,
+	fail_open_sends: u64,
+	fail_open_2xx: u64,
+	fail_open_429: u64,
+}
+
+impl HostThrottle {
+	fn new(config: &HostThrottleConfig) -> Result<Self, String> {
+		if !config.requests_per_second.is_finite() || config.requests_per_second <= 0.0 {
+			return Err("host_throttle.requests_per_second must be greater than 0".to_owned());
+		}
+		if config.burst == 0 {
+			return Err("host_throttle.burst must be greater than 0".to_owned());
+		}
+		if config.max_wait_ms == 0 {
+			return Err("host_throttle.max_wait_ms must be greater than 0".to_owned());
+		}
+		if config.max_hosts == 0 {
+			return Err("host_throttle.max_hosts must be greater than 0".to_owned());
+		}
+		if config.queue_capacity == 0 {
+			return Err("host_throttle.queue_capacity must be greater than 0".to_owned());
+		}
+		if config.observation_interval_ms == 0 {
+			return Err("host_throttle.observation_interval_ms must be greater than 0".to_owned());
+		}
+		if !config.recovery_drain_rate_per_second.is_finite()
+			|| config.recovery_drain_rate_per_second < 0.0
+		{
+			return Err(
+				"host_throttle.recovery_drain_rate_per_second must be 0 or greater".to_owned(),
+			);
+		}
+		if config.recovery_drain_burst == 0 {
+			return Err("host_throttle.recovery_drain_burst must be greater than 0".to_owned());
+		}
+		if config
+			.proactive_state_path
+			.as_ref()
+			.is_some_and(|path| path.as_os_str().is_empty())
+		{
+			return Err("host_throttle.proactive_state_path must not be empty".to_owned());
+		}
+		let mut proactive_hosts = HashMap::with_capacity(config.proactive_hosts.len());
+		for (configured_host, proactive) in &config.proactive_hosts {
+			let host = configured_host.trim().to_ascii_lowercase();
+			if host.is_empty() || host.contains("://") || host.contains('/') || host.contains(':') {
+				return Err(format!(
+					"host_throttle.proactive_hosts key must be a hostname without scheme, path, or port: {configured_host}"
+				));
+			}
+			if proactive_hosts.contains_key(&host) {
+				return Err(format!(
+					"host_throttle.proactive_hosts contains duplicate normalized host: {host}"
+				));
+			}
+			let initial_estimated_limit = proactive
+				.initial_estimated_limit
+				.unwrap_or(proactive.max_requests_per_second);
+			if !proactive.initial_requests_per_second.is_finite()
+				|| !initial_estimated_limit.is_finite()
+				|| !proactive.min_requests_per_second.is_finite()
+				|| !proactive.max_requests_per_second.is_finite()
+				|| proactive.min_requests_per_second <= 0.0
+				|| proactive.initial_requests_per_second < proactive.min_requests_per_second
+				|| proactive.initial_requests_per_second > proactive.max_requests_per_second
+				|| initial_estimated_limit < proactive.initial_requests_per_second
+				|| initial_estimated_limit > proactive.max_requests_per_second
+			{
+				return Err(format!(
+					"host_throttle.proactive_hosts.{host} rates must satisfy 0 < min <= initial <= initial estimated limit <= max"
+				));
+			}
+			if proactive.burst == 0 {
+				return Err(format!(
+					"host_throttle.proactive_hosts.{host}.burst must be greater than 0"
+				));
+			}
+			if !proactive.decrease_factor.is_finite()
+				|| proactive.decrease_factor <= 0.0
+				|| proactive.decrease_factor >= 1.0
+			{
+				return Err(format!(
+					"host_throttle.proactive_hosts.{host}.decrease_factor must be between 0 and 1"
+				));
+			}
+			if !proactive.increase_step.is_finite() || proactive.increase_step <= 0.0 {
+				return Err(format!(
+					"host_throttle.proactive_hosts.{host}.increase_step must be greater than 0"
+				));
+			}
+			if proactive.increase_interval_secs == 0 || proactive.quiet_period_secs == 0 {
+				return Err(format!(
+					"host_throttle.proactive_hosts.{host} intervals must be greater than 0"
+				));
+			}
+			if !proactive.target_reject_ratio.is_finite()
+				|| proactive.target_reject_ratio < 0.0
+				|| proactive.target_reject_ratio >= 1.0
+			{
+				return Err(format!(
+					"host_throttle.proactive_hosts.{host}.target_reject_ratio must be between 0 (inclusive) and 1 (exclusive)"
+				));
+			}
+			if proactive.burst_recovery_quiet_period_secs == 0
+				|| proactive.rate_recovery_quiet_period_secs == 0
+				|| proactive.recovery_min_samples == 0
+				|| proactive.burst_increase_step == 0
+				|| proactive.burst_decrease_observation_secs == 0
+				|| !proactive.estimated_limit_increase_step.is_finite()
+				|| proactive.estimated_limit_increase_step <= 0.0
+				|| proactive.rate_probe_observation_secs == 0
+				|| proactive.rate_probe_min_samples == 0
+			{
+				return Err(format!(
+					"host_throttle.proactive_hosts.{host} recovery settings must be greater than 0"
+				));
+			}
+			let wait = &proactive.wait_429;
+			if wait.window_secs == 0
+				|| wait.window_secs > 3_600
+				|| wait.min_samples == 0
+				|| !wait.max_ratio.is_finite()
+				|| wait.max_ratio <= 0.0
+				|| wait.max_ratio > 1.0
+				|| wait.consecutive_threshold == 0
+				|| wait.pause_secs == 0
+				|| wait.pause_secs > 86_400
+			{
+				return Err(format!("host_throttle.proactive_hosts.{host}.wait_429 requires window_secs in 1..=3600, positive sample and consecutive thresholds, max_ratio in (0, 1], and pause_secs in 1..=86400"));
+			}
+			proactive_hosts.insert(host, proactive.clone());
+		}
+		let mut throttle = Self::with_limits(
+			config.requests_per_second,
+			config.burst,
+			Duration::from_millis(config.max_wait_ms),
+			config.max_hosts,
+			config.queue_capacity,
+		);
+		throttle.observation_hosts = config
+			.observation_hosts
+			.iter()
+			.map(|host| host.trim().to_ascii_lowercase())
+			.filter(|host| !host.is_empty())
+			.collect();
+		throttle
+			.observation_hosts
+			.extend(proactive_hosts.keys().cloned());
+		throttle.observation_interval = Duration::from_millis(config.observation_interval_ms);
+		throttle.recovery_drain_rate_per_second = config.recovery_drain_rate_per_second;
+		throttle.recovery_drain_burst = f64::from(config.recovery_drain_burst);
+		throttle.fail_open_on_wait_timeout = config.fail_open_on_wait_timeout;
+		throttle.proactive_hosts = proactive_hosts;
+		throttle.proactive_state_path = config.proactive_state_path.clone();
+		throttle.restore_proactive_states();
+		Ok(throttle)
+	}
+
+	fn restore_proactive_states(&mut self) {
+		let Some(path) = self.proactive_state_path.as_ref() else {
+			return;
+		};
+		let saved = match std::fs::read(path) {
+			Ok(bytes) => serde_json::from_slice::<ProactiveStateFile>(&bytes)
+				.map_err(|error| error.to_string()),
+			Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+			Err(error) => Err(error.to_string()),
+		};
+		let saved = match saved {
+			Ok(saved) if saved.version == 1 => saved,
+			Ok(_) => {
+				tracing::warn!(path = %path.display(), "unsupported proactive state version; using configured initial values");
+				return;
+			}
+			Err(error) => {
+				tracing::warn!(path = %path.display(), %error, "failed to load proactive state; using configured initial values");
+				return;
+			}
+		};
+		let now = Instant::now();
+		let mut states = HashMap::new();
+		for (host, saved) in saved.hosts {
+			let Some(config) = self.proactive_hosts.get(&host) else {
+				continue;
+			};
+			if !saved.rate_per_second.is_finite()
+				|| !saved.estimated_limit.is_finite()
+				|| saved.rate_per_second < config.min_requests_per_second
+				|| saved.rate_per_second > saved.estimated_limit
+				|| saved.estimated_limit > config.max_requests_per_second
+				|| saved.learned_burst == 0
+				|| u64::from(saved.learned_burst)
+					> (self.queue_capacity as u64).max(u64::from(config.burst))
+				|| saved.burst_samples.len() > 300
+				|| saved.qualified_sample_count > saved.sample_count
+				|| saved.recovery_rejected > saved.recovery_sample_count
+				|| saved
+					.rate_probe
+					.as_ref()
+					.is_some_and(|probe| probe.initial_sample_count > saved.sample_count)
+				|| saved.wait_429.as_ref().is_some_and(|wait| {
+					wait.buckets.len() > 3_601
+						|| wait
+							.buckets
+							.iter()
+							.any(|(_, responses, limited)| limited > responses)
+						|| wait
+							.buckets
+							.iter()
+							.zip(wait.buckets.iter().skip(1))
+							.any(|(older, newer)| older.0 < newer.0)
+				}) {
+				tracing::warn!(
+					host,
+					"invalid or incompatible proactive state; using configured initial values"
+				);
+				continue;
+			}
+			let state = self.state_for_host(&mut states, &host, now);
+			if let Some(shadow) = state.proactive_shadow.as_mut() {
+				saved.restore(shadow, now, &config.wait_429);
+				tracing::info!(
+					host,
+					safe_rate = shadow.rate_per_second,
+					estimated_limit = shadow.estimated_limit,
+					burst = shadow.learned_burst,
+					sample_count = shadow.sample_count,
+					qualified_sample_count = shadow.qualified_sample_count,
+					rate_limit_episodes = shadow.rate_limit_episodes,
+					"proactive_learning_restored"
+				);
+			}
+		}
+		self.states = AsyncMutex::new(states);
+	}
+
+	async fn persist_proactive_states(&self) -> std::io::Result<()> {
+		let Some(path) = self.proactive_state_path.as_ref() else {
+			return Ok(());
+		};
+		let _persistence = self.persistence_lock.lock().await;
+		let saved = {
+			let states = self.states.lock().await;
+			let now = Instant::now();
+			ProactiveStateFile {
+				version: 1,
+				hosts: states
+					.iter()
+					.filter_map(|(host, state)| {
+						state
+							.proactive_shadow
+							.as_ref()
+							.map(|shadow| (host.clone(), SavedProactiveState::capture(shadow, now)))
+					})
+					.collect(),
+			}
+		};
+		let bytes = serde_json::to_vec(&saved).map_err(std::io::Error::other)?;
+		let parent = path
+			.parent()
+			.filter(|parent| !parent.as_os_str().is_empty())
+			.unwrap_or(Path::new("."));
+		tokio::fs::create_dir_all(parent).await?;
+		let mut temporary = path.as_os_str().to_os_string();
+		temporary.push(".tmp");
+		let temporary = PathBuf::from(temporary);
+		let mut file = tokio::fs::File::create(&temporary).await?;
+		tokio::io::AsyncWriteExt::write_all(&mut file, &bytes).await?;
+		file.sync_all().await?;
+		drop(file);
+		tokio::fs::rename(&temporary, path).await?;
+		tokio::fs::File::open(parent).await?.sync_all().await?;
+		Ok(())
+	}
+
+	fn with_limits(
+		rate_per_second: f64,
+		burst: u32,
+		max_wait: Duration,
+		max_hosts: usize,
+		queue_capacity: usize,
+	) -> Self {
+		Self {
+			max_rate_per_second: rate_per_second,
+			min_rate_per_second: rate_per_second.min(0.25),
+			burst: f64::from(burst),
+			max_wait,
+			max_hosts,
+			queue_capacity,
+			recovery_drain_rate_per_second: 0.0,
+			recovery_drain_burst: f64::from(default_host_throttle_recovery_drain_burst()),
+			fail_open_on_wait_timeout: false,
+			observation_hosts: HashSet::new(),
+			observation_interval: Duration::from_millis(
+				default_host_throttle_observation_interval_ms(),
+			),
+			proactive_hosts: HashMap::new(),
+			states: AsyncMutex::new(HashMap::new()),
+			proactive_state_path: None,
+			persistence_lock: AsyncMutex::new(()),
+		}
+	}
+
+	fn host_key(url: &reqwest::Url) -> Option<String> {
+		url.host_str().map(str::to_ascii_lowercase)
+	}
+
+	/// Host label for metrics: only hosts named in the config keep their name,
+	/// so the label set stays bounded.
+	fn metric_host(&self, url: &reqwest::Url) -> String {
+		Self::host_key(url)
+			.filter(|host| {
+				self.proactive_hosts.contains_key(host) || self.observation_hosts.contains(host)
+			})
+			.unwrap_or_else(|| METRIC_HOST_OTHER.to_owned())
+	}
+
+	fn state_for_host<'a>(
+		&self,
+		states: &'a mut HashMap<String, HostThrottleState>,
+		host: &str,
+		now: Instant,
+	) -> &'a mut HostThrottleState {
+		if !states.contains_key(host) && states.len() >= self.max_hosts {
+			states.retain(|_, state| now.duration_since(state.last_seen) < HOST_THROTTLE_IDLE_TTL);
+			if states.len() >= self.max_hosts {
+				if let Some(oldest) = states
+					.iter()
+					.min_by_key(|(_, state)| state.last_seen)
+					.map(|(host, _)| host.clone())
+				{
+					states.remove(&oldest);
+				}
+			}
+		}
+		states
+			.entry(host.to_owned())
+			.or_insert_with(|| HostThrottleState {
+				proactive_shadow: self.proactive_hosts.get(host).map(|config| {
+					let initial_estimated_limit = config
+						.initial_estimated_limit
+						.unwrap_or(config.max_requests_per_second);
+					tracing::info!(
+						host,
+						old_safe_rate = 0.0,
+						new_safe_rate = config.initial_requests_per_second,
+						old_estimated_limit = 0.0,
+						new_estimated_limit = initial_estimated_limit,
+						old_burst = 0,
+						new_burst = config.burst,
+						confidence = 0.0,
+						sample_count = 0,
+						qualified_sample_count = 0,
+						qualified_windows_since_increase = 0,
+						rate_limit_episodes = 0,
+						reason = "initialized",
+						"proactive_learning_adjusted"
+					);
+					ProactiveShadowState {
+						rate_per_second: config.initial_requests_per_second,
+						estimated_limit: initial_estimated_limit,
+						learned_burst: config.burst,
+						tokens: f64::from(config.burst),
+						last_refill: now,
+						stable_since: now,
+						last_burst_blocking_429: now,
+						last_rate_blocking_429: now,
+						cooldown_until: now,
+						last_increase: now,
+						last_burst_adjustment: now,
+						sample_count: 0,
+						qualified_sample_count: 0,
+						qualified_windows_since_increase: 0,
+						rate_limit_episodes: 0,
+						burst_bucket_started: now,
+						burst_bucket_count: 0,
+						burst_samples: VecDeque::with_capacity(300),
+						recovery_sample_count: 0,
+						recovery_rejected: 0,
+						recovery_constrained_2xx: 0,
+						last_recovery_log: None,
+						wait_429: Wait429State::default(),
+						rate_probe: None,
+						burst_low_target_since: None,
+					}
+				}),
+				tokens: self.burst,
+				rate_per_second: self.max_rate_per_second,
+				last_refill: now,
+				cooldown_until: now,
+				consecutive_429: 0,
+				recovery_successes: 0,
+				last_seen: now,
+				recovering: false,
+				draining: false,
+				drain_tokens: 0.0,
+				drain_last_refill: now,
+				gate: Arc::new(AsyncMutex::new(())),
+				queue_slots: Arc::new(Semaphore::new(self.queue_capacity)),
+				deadline_slots: Arc::new(Semaphore::new(1)),
+				deadline_last_send: None,
+				window: HostThrottleWindow::default(),
+			})
+	}
+
+	/// While draining after recovery, a request that cannot be queued in time is sent
+	/// instead of rejected, so pacing never adds failures.
+	async fn drain_fail_open(
+		&self,
+		host: &str,
+		waited: Duration,
+		shadow_decision: Option<ProactiveShadowDecision>,
+	) -> Option<HostThrottlePermit> {
+		let mut states = self.states.lock().await;
+		let state = states.get_mut(host)?;
+		if state.recovering || !state.draining {
+			return None;
+		}
+		state.window.drain_fail_open = state.window.drain_fail_open.saturating_add(1);
+		state.window.sends = state.window.sends.saturating_add(1);
+		state.window.throttled = state.window.throttled.saturating_add(1);
+		state.window.wait_ms = state
+			.window
+			.wait_ms
+			.saturating_add(waited.as_millis() as u64);
+		Some(HostThrottlePermit {
+			waited,
+			throttled: true,
+			shadow_decision,
+			prefer_stale: false,
+			_gate: None,
+			_deadline_slot: None,
+		})
+	}
+
+	/// Decides whether a request whose wait budget ran out is sent without a send slot,
+	/// and counts it if so. During a cooldown the host still answers 429, so sending
+	/// would only add load and prolong the recovery.
+	async fn try_fail_open(&self, url: &reqwest::Url) -> bool {
+		if !self.fail_open_on_wait_timeout {
+			return false;
+		}
+		let Some(host) = Self::host_key(url) else {
+			return false;
+		};
+		let mut states = self.states.lock().await;
+		let now = Instant::now();
+		let state = self.state_for_host(&mut states, &host, now);
+		if now < state.cooldown_until {
+			return false;
+		}
+		state.window.sends = state.window.sends.saturating_add(1);
+		state.window.fail_open_sends = state.window.fail_open_sends.saturating_add(1);
+		true
+	}
+
+	async fn record_fail_open_response(&self, url: &reqwest::Url, status: reqwest::StatusCode) {
+		let Some(host) = Self::host_key(url) else {
+			return;
+		};
+		let mut states = self.states.lock().await;
+		let Some(state) = states.get_mut(&host) else {
+			return;
+		};
+		if status.is_success() {
+			state.window.fail_open_2xx = state.window.fail_open_2xx.saturating_add(1);
+		} else if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+			state.window.fail_open_429 = state.window.fail_open_429.saturating_add(1);
+		}
+	}
+
+	fn observation_interval(&self) -> Option<Duration> {
+		(!self.observation_hosts.is_empty()).then_some(self.observation_interval)
+	}
+
+	async fn record_rejection(&self, host: &str, waited: Duration) {
+		if let Some(state) = self.states.lock().await.get_mut(host) {
+			state.window.rejected = state.window.rejected.saturating_add(1);
+			state.window.wait_ms = state
+				.window
+				.wait_ms
+				.saturating_add(waited.as_millis() as u64);
+		}
+	}
+
+	fn proactive_confidence(shadow: &ProactiveShadowState) -> f64 {
+		let sample_confidence = (shadow.qualified_sample_count as f64 / 10_000.0).min(1.0);
+		let episode_confidence = (shadow.rate_limit_episodes as f64 / 20.0).min(1.0);
+		sample_confidence * (0.25 + 0.75 * episode_confidence)
+	}
+
+	fn log_proactive_adjustment(
+		host: &str,
+		shadow: &ProactiveShadowState,
+		old_rate: f64,
+		old_estimated_limit: f64,
+		old_burst: u32,
+		reason: &'static str,
+	) {
+		if old_rate == shadow.rate_per_second
+			&& old_estimated_limit == shadow.estimated_limit
+			&& old_burst == shadow.learned_burst
+		{
+			return;
+		}
+		tracing::info!(
+			host,
+			old_safe_rate = old_rate,
+			new_safe_rate = shadow.rate_per_second,
+			old_estimated_limit,
+			new_estimated_limit = shadow.estimated_limit,
+			old_burst,
+			new_burst = shadow.learned_burst,
+			confidence = Self::proactive_confidence(shadow),
+			sample_count = shadow.sample_count,
+			qualified_sample_count = shadow.qualified_sample_count,
+			qualified_windows_since_increase = shadow.qualified_windows_since_increase,
+			rate_limit_episodes = shadow.rate_limit_episodes,
+			reason,
+			"proactive_learning_adjusted"
+		);
+	}
+
+	fn push_burst_sample(shadow: &mut ProactiveShadowState, sample: u32) {
+		if sample == 0 {
+			return;
+		}
+		if shadow.burst_samples.len() == 300 {
+			shadow.burst_samples.pop_front();
+		}
+		shadow.burst_samples.push_back(sample);
+	}
+
+	fn log_proactive_recovery_deferred(
+		host: &str,
+		shadow: &mut ProactiveShadowState,
+		config: &ProactiveHostConfig,
+		window: &HostThrottleWindow,
+		now: Instant,
+		observed_burst_target: u32,
+		has_load_evidence: bool,
+	) {
+		let decisions = window
+			.shadow_passed
+			.saturating_add(window.shadow_waited)
+			.saturating_add(window.shadow_rejected);
+		let has_activity = decisions > 0
+			|| window.shadow_passed_responses > 0
+			|| window.shadow_waited_responses > 0
+			|| window.shadow_rejected_responses > 0
+			|| window.shadow_passed_2xx > 0
+			|| window.shadow_waited_2xx > 0
+			|| window.shadow_rejected_2xx > 0
+			|| window.responses_429 > 0;
+		if !has_activity
+			|| shadow
+				.last_recovery_log
+				.is_some_and(|last| now.saturating_duration_since(last) < Duration::from_secs(60))
+		{
+			return;
+		}
+		let quiet_remaining = Duration::from_secs(config.quiet_period_secs)
+			.saturating_sub(now.saturating_duration_since(shadow.stable_since));
+		let burst_quiet_remaining = Duration::from_secs(config.burst_recovery_quiet_period_secs)
+			.saturating_sub(now.saturating_duration_since(shadow.last_burst_blocking_429));
+		let rate_quiet_remaining = Duration::from_secs(config.rate_recovery_quiet_period_secs)
+			.saturating_sub(now.saturating_duration_since(shadow.last_rate_blocking_429));
+		let burst_adjustment_remaining = Duration::from_secs(config.increase_interval_secs)
+			.saturating_sub(now.saturating_duration_since(shadow.last_burst_adjustment));
+		let increase_remaining = Duration::from_secs(config.increase_interval_secs)
+			.saturating_sub(now.saturating_duration_since(shadow.last_increase));
+		let reject_ratio = if shadow.recovery_sample_count == 0 {
+			0.0
+		} else {
+			shadow.recovery_rejected as f64 / shadow.recovery_sample_count as f64
+		};
+		let mut common = Vec::new();
+		if !quiet_remaining.is_zero() {
+			common.push("quiet_period");
+		}
+		if shadow.recovery_sample_count < config.recovery_min_samples {
+			common.push("insufficient_recovery_samples");
+		}
+		if reject_ratio <= config.target_reject_ratio {
+			common.push("reject_pressure_below_target");
+		}
+		if shadow.recovery_constrained_2xx == 0 {
+			common.push("no_constrained_2xx");
+		}
+		let mut burst_blockers = common.clone();
+		if shadow.burst_samples.len() < 10 {
+			burst_blockers.push("insufficient_burst_samples");
+		}
+		if !burst_quiet_remaining.is_zero() {
+			burst_blockers.push("burst_429_quiet_period");
+		}
+		if !burst_adjustment_remaining.is_zero() {
+			burst_blockers.push("burst_adjustment_interval");
+		}
+		if shadow.burst_samples.len() >= 10 && observed_burst_target <= shadow.learned_burst {
+			burst_blockers.push("burst_target_reached");
+		}
+		let mut rate_blockers = common;
+		let mut decrease_blockers = Vec::new();
+		if !quiet_remaining.is_zero() {
+			decrease_blockers.push("quiet_period");
+		}
+		if shadow.burst_samples.len() < 60 {
+			decrease_blockers.push("insufficient_burst_samples");
+		}
+		if observed_burst_target.saturating_add(2) >= shadow.learned_burst {
+			decrease_blockers.push("burst_target_not_low");
+		}
+		if !burst_adjustment_remaining.is_zero() {
+			decrease_blockers.push("burst_adjustment_interval");
+		}
+		let decrease_remaining = if shadow.burst_samples.len() >= 60
+			&& observed_burst_target.saturating_add(2) < shadow.learned_burst
+		{
+			Duration::from_secs(config.burst_decrease_observation_secs).saturating_sub(
+				shadow
+					.burst_low_target_since
+					.map_or(Duration::ZERO, |since| now.saturating_duration_since(since)),
+			)
+		} else {
+			Duration::ZERO
+		};
+		if !decrease_remaining.is_zero() {
+			decrease_blockers.push("burst_decrease_observation_period");
+		}
+		if observed_burst_target > shadow.learned_burst {
+			rate_blockers.push("burst_recovery_pending");
+		}
+		if !rate_quiet_remaining.is_zero() {
+			rate_blockers.push("rate_429_quiet_period");
+		}
+		if !shadow.wait_429.pause_remaining(now).is_zero() {
+			rate_blockers.push("wait_429_short_term_pause");
+		}
+		let (probe_pending, probe_remaining, probe_samples) =
+			shadow
+				.rate_probe
+				.as_ref()
+				.map_or((false, Duration::ZERO, 0), |probe| {
+					let elapsed = probe.started.map_or(Duration::ZERO, |started| {
+						now.saturating_duration_since(started)
+					});
+					let samples = if probe.started.is_some() {
+						shadow
+							.sample_count
+							.saturating_sub(probe.initial_sample_count)
+					} else {
+						0
+					};
+					(
+						probe.started.is_none(),
+						Duration::from_secs(config.rate_probe_observation_secs)
+							.saturating_sub(elapsed),
+						samples,
+					)
+				});
+		if probe_pending {
+			rate_blockers.push("rate_probe_target_pending");
+		} else if shadow.rate_probe.is_some() {
+			if !probe_remaining.is_zero() {
+				rate_blockers.push("rate_probe_observation_period");
+			}
+			if probe_samples < config.rate_probe_min_samples {
+				rate_blockers.push("insufficient_rate_probe_samples");
+			}
+		}
+		if shadow.estimated_limit >= config.max_requests_per_second {
+			rate_blockers.push("max_rate_reached");
+		}
+		let mut safe_rate_blockers = Vec::new();
+		if !quiet_remaining.is_zero() {
+			safe_rate_blockers.push("quiet_period");
+		}
+		if window.shadow_passed_2xx == 0 {
+			safe_rate_blockers.push("no_passed_2xx");
+		}
+		if !has_load_evidence {
+			safe_rate_blockers.push("no_load_evidence");
+		}
+		if shadow.qualified_windows_since_increase < PROACTIVE_SHADOW_REQUIRED_QUALIFIED_WINDOWS {
+			safe_rate_blockers.push("insufficient_qualified_windows");
+		}
+		if !increase_remaining.is_zero() {
+			safe_rate_blockers.push("increase_interval");
+		}
+		if shadow.rate_per_second >= shadow.estimated_limit {
+			safe_rate_blockers.push("estimated_limit_reached");
+		}
+		if shadow.rate_per_second >= config.max_requests_per_second {
+			safe_rate_blockers.push("max_rate_reached");
+		}
+		let reasons = |blockers: Vec<&str>| {
+			if blockers.is_empty() {
+				"eligible".to_owned()
+			} else {
+				blockers.join(",")
+			}
+		};
+		let (wait_responses, wait_429_responses) = shadow.wait_429.counts(now, &config.wait_429);
+		tracing::info!(
+			host,
+			phase = "before_adjustment",
+			burst_blockers = %reasons(burst_blockers),
+			burst_decrease_blockers = %reasons(decrease_blockers),
+			burst_decrease_pending = shadow.burst_low_target_since.is_some(),
+			burst_decrease_remaining_secs = decrease_remaining.as_secs_f64(),
+			burst_decrease_observation_secs = config.burst_decrease_observation_secs,
+			rate_limit_blockers = %reasons(rate_blockers),
+			safe_rate_blockers = %reasons(safe_rate_blockers),
+			safe_rate = shadow.rate_per_second,
+			estimated_limit = shadow.estimated_limit,
+			max_rate = config.max_requests_per_second,
+			learned_burst = shadow.learned_burst,
+			observed_burst_target,
+			recovery_sample_count = shadow.recovery_sample_count,
+			recovery_min_samples = config.recovery_min_samples,
+			reject_ratio,
+			target_reject_ratio = config.target_reject_ratio,
+			constrained_2xx = shadow.recovery_constrained_2xx,
+			burst_sample_count = shadow.burst_samples.len(),
+			qualified_windows = shadow.qualified_windows_since_increase,
+			required_qualified_windows = PROACTIVE_SHADOW_REQUIRED_QUALIFIED_WINDOWS,
+			passed_2xx = window.shadow_passed_2xx,
+			has_load_evidence,
+			quiet_remaining_secs = quiet_remaining.as_secs_f64(),
+			burst_quiet_remaining_secs = burst_quiet_remaining.as_secs_f64(),
+			rate_quiet_remaining_secs = rate_quiet_remaining.as_secs_f64(),
+			burst_adjustment_remaining_secs = burst_adjustment_remaining.as_secs_f64(),
+			increase_remaining_secs = increase_remaining.as_secs_f64(),
+			wait_response_count = wait_responses,
+			wait_429_count = wait_429_responses,
+			wait_429_ratio = if wait_responses == 0 { 0.0 } else { wait_429_responses as f64 / wait_responses as f64 },
+			wait_429_consecutive = if wait_responses == 0 { 0 } else { shadow.wait_429.consecutive },
+			wait_429_pause_remaining_secs = shadow.wait_429.pause_remaining(now).as_secs_f64(),
+			wait_429_window_secs = config.wait_429.window_secs,
+			wait_429_min_samples = config.wait_429.min_samples,
+			wait_429_max_ratio = config.wait_429.max_ratio,
+			wait_429_consecutive_threshold = config.wait_429.consecutive_threshold,
+			wait_429_pause_secs = config.wait_429.pause_secs,
+			rate_probe_active = shadow.rate_probe.is_some(),
+			rate_probe_target_pending = probe_pending,
+			rate_probe_remaining_secs = probe_remaining.as_secs_f64(),
+			rate_probe_new_samples = probe_samples,
+			rate_probe_min_samples = config.rate_probe_min_samples,
+			rate_probe_observation_secs = config.rate_probe_observation_secs,
+			"proactive_recovery_deferred"
+		);
+		shadow.last_recovery_log = Some(now);
+	}
+
+	fn adapt_proactive_shadow_window(
+		host: &str,
+		state: &mut HostThrottleState,
+		config: &ProactiveHostConfig,
+		window: &HostThrottleWindow,
+		now: Instant,
+		queue_capacity: usize,
+		observation_interval: Duration,
+	) {
+		let Some(shadow) = &mut state.proactive_shadow else {
+			return;
+		};
+		if now.duration_since(shadow.burst_bucket_started) >= Duration::from_secs(1) {
+			Self::push_burst_sample(shadow, shadow.burst_bucket_count);
+			shadow.burst_bucket_started = now;
+			shadow.burst_bucket_count = 0;
+		}
+
+		let decisions = window
+			.shadow_passed
+			.saturating_add(window.shadow_waited)
+			.saturating_add(window.shadow_rejected);
+		let constrained = window.shadow_waited.saturating_add(window.shadow_rejected);
+		let available_requests = shadow.rate_per_second * observation_interval.as_secs_f64();
+		let utilization = if available_requests <= f64::EPSILON {
+			0.0
+		} else {
+			decisions as f64 / available_requests
+		};
+		let has_load_evidence = constrained > 0 || utilization >= PROACTIVE_SHADOW_MIN_UTILIZATION;
+		shadow.recovery_sample_count = shadow.recovery_sample_count.saturating_add(decisions);
+		shadow.recovery_rejected = shadow
+			.recovery_rejected
+			.saturating_add(window.shadow_rejected);
+		shadow.recovery_constrained_2xx = shadow
+			.recovery_constrained_2xx
+			.saturating_add(window.shadow_waited_2xx)
+			.saturating_add(window.shadow_rejected_2xx);
+		if has_load_evidence {
+			shadow.qualified_sample_count = shadow
+				.qualified_sample_count
+				.saturating_add(window.shadow_passed_2xx);
+			if window.shadow_passed_2xx > 0 {
+				shadow.qualified_windows_since_increase =
+					shadow.qualified_windows_since_increase.saturating_add(1);
+			}
+		}
+
+		let max_burst = u32::try_from(queue_capacity).unwrap_or(u32::MAX).max(1);
+		let observed_burst_target = if shadow.burst_samples.len() >= 10 {
+			let mut samples: Vec<u32> = shadow.burst_samples.iter().copied().collect();
+			samples.sort_unstable();
+			let index = ((samples.len() - 1) * 95) / 100;
+			((f64::from(samples[index]) * 1.25).ceil() as u32).clamp(1, max_burst)
+		} else {
+			shadow.learned_burst
+		};
+		if shadow.burst_samples.len() >= 60
+			&& observed_burst_target.saturating_add(2) < shadow.learned_burst
+		{
+			shadow.burst_low_target_since.get_or_insert(now);
+		} else {
+			shadow.burst_low_target_since = None;
+		}
+		Self::log_proactive_recovery_deferred(
+			host,
+			shadow,
+			config,
+			window,
+			now,
+			observed_burst_target,
+			has_load_evidence,
+		);
+		if now.duration_since(shadow.stable_since) < Duration::from_secs(config.quiet_period_secs) {
+			return;
+		}
+		let old_rate = shadow.rate_per_second;
+		let old_estimated_limit = shadow.estimated_limit;
+		let old_burst = shadow.learned_burst;
+		let mut reason = "stable_increase";
+		let adjustment_interval = Duration::from_secs(config.increase_interval_secs);
+		let reject_ratio = if shadow.recovery_sample_count == 0 {
+			0.0
+		} else {
+			shadow.recovery_rejected as f64 / shadow.recovery_sample_count as f64
+		};
+		let has_reject_pressure = shadow.recovery_sample_count >= config.recovery_min_samples
+			&& reject_ratio > config.target_reject_ratio
+			&& shadow.recovery_constrained_2xx > 0;
+		if shadow.burst_samples.len() >= 10 {
+			if has_reject_pressure
+				&& now.duration_since(shadow.last_burst_blocking_429)
+					>= Duration::from_secs(config.burst_recovery_quiet_period_secs)
+				&& now.duration_since(shadow.last_burst_adjustment) >= adjustment_interval
+				&& observed_burst_target > shadow.learned_burst
+			{
+				shadow.learned_burst = shadow
+					.learned_burst
+					.saturating_add(config.burst_increase_step)
+					.min(observed_burst_target)
+					.min(max_burst);
+				shadow.last_burst_adjustment = now;
+				shadow.burst_low_target_since = None;
+				shadow.recovery_sample_count = 0;
+				shadow.recovery_rejected = 0;
+				shadow.recovery_constrained_2xx = 0;
+				reason = "reject_pressure_burst_probe";
+			} else if shadow.burst_samples.len() >= 60
+				&& now.duration_since(shadow.last_burst_adjustment) >= adjustment_interval
+				&& observed_burst_target.saturating_add(2) < shadow.learned_burst
+				&& shadow.burst_low_target_since.is_some_and(|since| {
+					now.saturating_duration_since(since)
+						>= Duration::from_secs(config.burst_decrease_observation_secs)
+				}) {
+				shadow.learned_burst = shadow.learned_burst.saturating_sub(1).max(1);
+				shadow.last_burst_adjustment = now;
+				shadow.burst_low_target_since = None;
+				reason = "observed_burst";
+			}
+		}
+
+		if has_reject_pressure
+			&& shadow.recovery_sample_count >= config.recovery_min_samples
+			&& observed_burst_target <= shadow.learned_burst
+			&& now.duration_since(shadow.last_rate_blocking_429)
+				>= Duration::from_secs(config.rate_recovery_quiet_period_secs)
+			&& shadow.wait_429.pause_remaining(now).is_zero()
+			&& shadow
+				.rate_probe
+				.as_ref()
+				.is_none_or(|probe| probe.ready(now, shadow.sample_count, config))
+			&& shadow.estimated_limit < config.max_requests_per_second
+		{
+			shadow.estimated_limit = (shadow.estimated_limit
+				+ config.estimated_limit_increase_step)
+				.min(config.max_requests_per_second);
+			shadow.rate_probe = Some(RateProbeObservation {
+				started: None,
+				initial_sample_count: shadow.sample_count,
+			});
+			shadow.recovery_sample_count = 0;
+			shadow.recovery_rejected = 0;
+			shadow.recovery_constrained_2xx = 0;
+			reason = "reject_pressure_rate_probe";
+		}
+
+		if window.shadow_passed_2xx > 0
+			&& has_load_evidence
+			&& shadow.qualified_windows_since_increase
+				>= PROACTIVE_SHADOW_REQUIRED_QUALIFIED_WINDOWS
+			&& now.duration_since(shadow.last_increase) >= adjustment_interval
+		{
+			shadow.rate_per_second = (shadow.rate_per_second + config.increase_step)
+				.min(shadow.estimated_limit)
+				.min(config.max_requests_per_second);
+			shadow.last_increase = now;
+			shadow.qualified_windows_since_increase = 0;
+		}
+
+		shadow.tokens = shadow.tokens.min(f64::from(shadow.learned_burst));
+		if let Some(probe) = shadow.rate_probe.as_mut() {
+			if probe.started.is_none() && shadow.rate_per_second >= shadow.estimated_limit {
+				probe.started = Some(now);
+				probe.initial_sample_count = shadow.sample_count;
+			}
+		}
+		Self::log_proactive_adjustment(
+			host,
+			shadow,
+			old_rate,
+			old_estimated_limit,
+			old_burst,
+			reason,
+		);
+	}
+
+	fn observe_proactive_shadow_request(
+		state: &mut HostThrottleState,
+		now: Instant,
+		max_wait: Duration,
+		queue_capacity: usize,
+	) -> Option<ProactiveShadowDecision> {
+		let (Some(shadow), window) = (&mut state.proactive_shadow, &mut state.window) else {
+			return None;
+		};
+		shadow.sample_count = shadow.sample_count.saturating_add(1);
+		if now.duration_since(shadow.burst_bucket_started) >= Duration::from_secs(1) {
+			Self::push_burst_sample(shadow, shadow.burst_bucket_count);
+			shadow.burst_bucket_started = now;
+			shadow.burst_bucket_count = 0;
+		}
+		shadow.burst_bucket_count = shadow.burst_bucket_count.saturating_add(1);
+		let refill_seconds = now
+			.saturating_duration_since(shadow.last_refill)
+			.as_secs_f64();
+		shadow.tokens = (shadow.tokens + refill_seconds * shadow.rate_per_second)
+			.min(f64::from(shadow.learned_burst));
+		shadow.last_refill = now;
+
+		if shadow.tokens >= 1.0 {
+			shadow.tokens -= 1.0;
+			window.shadow_passed = window.shadow_passed.saturating_add(1);
+			return Some(ProactiveShadowDecision::Pass);
+		}
+
+		let wait = Duration::try_from_secs_f64((1.0 - shadow.tokens) / shadow.rate_per_second)
+			.unwrap_or(Duration::MAX);
+		let queued = (-shadow.tokens).ceil().max(0.0) as usize;
+		if wait <= max_wait && queued < queue_capacity {
+			shadow.tokens -= 1.0;
+			window.shadow_waited = window.shadow_waited.saturating_add(1);
+			window.shadow_wait_ms = window
+				.shadow_wait_ms
+				.saturating_add(wait.as_millis() as u64);
+			window.shadow_queue_peak = window
+				.shadow_queue_peak
+				.max((-shadow.tokens).ceil().max(0.0) as usize);
+			Some(ProactiveShadowDecision::Wait)
+		} else {
+			window.shadow_rejected = window.shadow_rejected.saturating_add(1);
+			Some(ProactiveShadowDecision::Reject)
+		}
+	}
+
+	fn observe_proactive_shadow_response(
+		host: &str,
+		state: &mut HostThrottleState,
+		config: &ProactiveHostConfig,
+		status: reqwest::StatusCode,
+		now: Instant,
+		incident_cooldown: Duration,
+		decision: Option<ProactiveShadowDecision>,
+	) {
+		if decision.is_none() {
+			return;
+		}
+		let (responses, rate_limited) = match decision {
+			Some(ProactiveShadowDecision::Pass) => (
+				&mut state.window.shadow_passed_responses,
+				&mut state.window.shadow_passed_429,
+			),
+			Some(ProactiveShadowDecision::Wait) => (
+				&mut state.window.shadow_waited_responses,
+				&mut state.window.shadow_waited_429,
+			),
+			Some(ProactiveShadowDecision::Reject) => (
+				&mut state.window.shadow_rejected_responses,
+				&mut state.window.shadow_rejected_429,
+			),
+			None => return,
+		};
+		*responses = responses.saturating_add(1);
+		if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+			*rate_limited = rate_limited.saturating_add(1);
+		}
+		if status.is_success() {
+			match decision {
+				Some(ProactiveShadowDecision::Pass) => {
+					state.window.shadow_passed_2xx =
+						state.window.shadow_passed_2xx.saturating_add(1);
+				}
+				Some(ProactiveShadowDecision::Wait) => {
+					state.window.shadow_waited_2xx =
+						state.window.shadow_waited_2xx.saturating_add(1);
+				}
+				Some(ProactiveShadowDecision::Reject) => {
+					state.window.shadow_rejected_2xx =
+						state.window.shadow_rejected_2xx.saturating_add(1);
+				}
+				None => {}
+			}
+		}
+		let Some(shadow) = &mut state.proactive_shadow else {
+			return;
+		};
+		if decision == Some(ProactiveShadowDecision::Wait) {
+			shadow.wait_429.observe(status, now, &config.wait_429);
+			return;
+		}
+		if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+			if decision != Some(ProactiveShadowDecision::Pass) {
+				return;
+			}
+			shadow.last_burst_blocking_429 = now;
+			shadow.last_rate_blocking_429 = now;
+			shadow.rate_probe = None;
+			shadow.burst_low_target_since = None;
+			shadow.stable_since = now;
+			shadow.recovery_sample_count = 0;
+			shadow.recovery_rejected = 0;
+			shadow.recovery_constrained_2xx = 0;
+			shadow.burst_samples.clear();
+			if now >= shadow.cooldown_until {
+				let old_rate = shadow.rate_per_second;
+				let old_estimated_limit = shadow.estimated_limit;
+				let old_burst = shadow.learned_burst;
+				shadow.rate_per_second = (shadow.rate_per_second * config.decrease_factor)
+					.max(config.min_requests_per_second);
+				shadow.estimated_limit = shadow
+					.estimated_limit
+					.min(old_rate * PROACTIVE_SHADOW_UNSAFE_RATE_MARGIN)
+					.max(config.min_requests_per_second);
+				shadow.learned_burst = ((f64::from(shadow.learned_burst) * config.decrease_factor)
+					.floor() as u32)
+					.max(1);
+				shadow.tokens = 0.0;
+				shadow.last_refill = now;
+				shadow.cooldown_until = now + incident_cooldown;
+				shadow.last_burst_adjustment = now;
+				shadow.rate_limit_episodes = shadow.rate_limit_episodes.saturating_add(1);
+				shadow.qualified_windows_since_increase = 0;
+				shadow.burst_samples.clear();
+				Self::log_proactive_adjustment(
+					host,
+					shadow,
+					old_rate,
+					old_estimated_limit,
+					old_burst,
+					"upstream_429",
+				);
+			}
+		}
+	}
+
+	async fn take_observations(&self) -> Vec<HostThrottleObservation> {
+		let mut states = self.states.lock().await;
+		let now = Instant::now();
+		let mut observations = Vec::with_capacity(self.observation_hosts.len());
+		for host in &self.observation_hosts {
+			let Some(state) = states.get_mut(host) else {
+				continue;
+			};
+			let window = std::mem::take(&mut state.window);
+			if let Some(config) = self.proactive_hosts.get(host) {
+				Self::adapt_proactive_shadow_window(
+					host,
+					state,
+					config,
+					&window,
+					now,
+					self.queue_capacity,
+					self.observation_interval,
+				);
+			}
+			let queue_depth = self.queue_capacity - state.queue_slots.available_permits();
+			let has_activity = window.sends > 0
+				|| window.shadow_passed_responses > 0
+				|| window.shadow_waited_responses > 0
+				|| window.shadow_rejected_responses > 0
+				|| window.responses_2xx > 0
+				|| window.responses_429 > 0
+				|| window.responses_other > 0
+				|| window.throttled > 0
+				|| window.rejected > 0
+				|| window.wait_ms > 0
+				|| queue_depth > 0
+				|| window.shadow_passed > 0
+				|| window.shadow_waited > 0
+				|| window.shadow_rejected > 0
+				|| window.shadow_wait_ms > 0
+				|| window.stale_instead_of_wait > 0
+				|| window.stale_instead_of_reject > 0
+				|| window.stale_instead_of_cooldown > 0
+				|| window.drain_waited > 0
+				|| window.drain_fail_open > 0
+				|| window.fail_open_sends > 0;
+			if !has_activity {
+				continue;
+			}
+			let shadow = state.proactive_shadow.as_ref();
+			observations.push(HostThrottleObservation {
+				host: host.clone(),
+				sends: window.sends,
+				responses_2xx: window.responses_2xx,
+				responses_429: window.responses_429,
+				responses_other: window.responses_other,
+				throttled: window.throttled,
+				rejected: window.rejected,
+				wait_ms: window.wait_ms,
+				queue_depth,
+				queue_peak: window.queue_peak,
+				rate_per_second: state.rate_per_second,
+				tokens: state.tokens,
+				cooldown_remaining_ms: state
+					.cooldown_until
+					.saturating_duration_since(now)
+					.as_millis() as u64,
+				recovering: state.recovering,
+				shadow_enabled: shadow.is_some(),
+				shadow_passed: window.shadow_passed,
+				shadow_passed_2xx: window.shadow_passed_2xx,
+				shadow_waited: window.shadow_waited,
+				shadow_waited_2xx: window.shadow_waited_2xx,
+				shadow_rejected: window.shadow_rejected,
+				shadow_rejected_2xx: window.shadow_rejected_2xx,
+				shadow_wait_ms: window.shadow_wait_ms,
+				shadow_queue_peak: window.shadow_queue_peak,
+				shadow_rate_per_second: shadow.map_or(0.0, |shadow| shadow.rate_per_second),
+				shadow_tokens: shadow.map_or(0.0, |shadow| shadow.tokens),
+				shadow_passed_responses: window.shadow_passed_responses,
+				shadow_waited_responses: window.shadow_waited_responses,
+				shadow_rejected_responses: window.shadow_rejected_responses,
+				shadow_passed_429: window.shadow_passed_429,
+				shadow_waited_429: window.shadow_waited_429,
+				shadow_rejected_429: window.shadow_rejected_429,
+				stale_instead_of_wait: window.stale_instead_of_wait,
+				stale_instead_of_reject: window.stale_instead_of_reject,
+				stale_instead_of_cooldown: window.stale_instead_of_cooldown,
+				drain_waited: window.drain_waited,
+				drain_fail_open: window.drain_fail_open,
+				fail_open_sends: window.fail_open_sends,
+				fail_open_2xx: window.fail_open_2xx,
+				fail_open_429: window.fail_open_429,
+			});
+		}
+		drop(states);
+		if let Err(error) = self.persist_proactive_states().await {
+			tracing::warn!(%error, "failed to persist proactive learning state");
+		}
+		observations
+	}
+
+	async fn acquire(
+		&self,
+		url: &reqwest::Url,
+		wait_budget: Duration,
+	) -> Result<HostThrottlePermit, HostThrottleRejection> {
+		self.acquire_with_limit(url, wait_budget, self.max_wait, None, false)
+			.await
+	}
+
+	async fn acquire_preferring_stale(
+		&self,
+		url: &reqwest::Url,
+		wait_budget: Duration,
+		stale_available: bool,
+	) -> Result<HostThrottlePermit, HostThrottleRejection> {
+		self.acquire_with_limit(url, wait_budget, self.max_wait, None, stale_available)
+			.await
+	}
+
+	async fn acquire_for_recovery(
+		&self,
+		url: &reqwest::Url,
+		wait_budget: Duration,
+		shadow_decision: Option<ProactiveShadowDecision>,
+	) -> Result<HostThrottlePermit, HostThrottleRejection> {
+		self.acquire_with_limit(url, wait_budget, wait_budget, Some(shadow_decision), false)
+			.await
+	}
+
+	fn deadline_fallback_rate(&self, state: &HostThrottleState) -> f64 {
+		let shadow_rate = state.proactive_shadow.as_ref().and_then(|shadow| {
+			(shadow.qualified_sample_count >= PROACTIVE_SHADOW_FALLBACK_MIN_QUALIFIED_SAMPLES
+				&& shadow.rate_limit_episodes > 0)
+				.then_some(shadow.rate_per_second)
+		});
+		self.max_rate_per_second
+			.min(state.rate_per_second)
+			.min(shadow_rate.unwrap_or(f64::INFINITY))
+	}
+
+	async fn acquire_for_deadline_fallback(
+		&self,
+		url: &reqwest::Url,
+		wait_budget: Duration,
+		shadow_decision: Option<ProactiveShadowDecision>,
+	) -> Result<HostThrottlePermit, HostThrottleRejection> {
+		let Some(host) = Self::host_key(url) else {
+			return Ok(HostThrottlePermit {
+				waited: Duration::ZERO,
+				throttled: false,
+				shadow_decision: None,
+				prefer_stale: false,
+				_gate: None,
+				_deadline_slot: None,
+			});
+		};
+		let started = Instant::now();
+		let deadline_slots = {
+			let mut states = self.states.lock().await;
+			let now = Instant::now();
+			self.state_for_host(&mut states, &host, now)
+				.deadline_slots
+				.clone()
+		};
+		let deadline_slot =
+			match tokio::time::timeout(wait_budget, deadline_slots.acquire_owned()).await {
+				Ok(Ok(slot)) => slot,
+				_ => {
+					let waited = started.elapsed();
+					self.record_rejection(&host, waited).await;
+					return Err(HostThrottleRejection {
+						waited,
+						retry_after: Duration::from_secs_f64(1.0 / self.max_rate_per_second),
+						shadow_decision,
+					});
+				}
+			};
+		loop {
+			let sleep_for = {
+				let mut states = self.states.lock().await;
+				let now = Instant::now();
+				let state = self.state_for_host(&mut states, &host, now);
+				let interval = Duration::from_secs_f64(1.0 / self.deadline_fallback_rate(state));
+				let rate_ready_at = state
+					.deadline_last_send
+					.map_or(now, |last_send| last_send + interval);
+				let ready_at = rate_ready_at.max(state.cooldown_until);
+				if ready_at <= now {
+					let waited = started.elapsed();
+					state.deadline_last_send = Some(now);
+					state.last_seen = now;
+					state.window.sends = state.window.sends.saturating_add(1);
+					state.window.throttled = state.window.throttled.saturating_add(1);
+					state.window.wait_ms = state
+						.window
+						.wait_ms
+						.saturating_add(waited.as_millis() as u64);
+					None
+				} else {
+					Some(ready_at.saturating_duration_since(now))
+				}
+			};
+			let Some(sleep_for) = sleep_for else {
+				return Ok(HostThrottlePermit {
+					waited: started.elapsed(),
+					throttled: true,
+					shadow_decision,
+					prefer_stale: false,
+					_gate: None,
+					_deadline_slot: Some(deadline_slot),
+				});
+			};
+			let elapsed = started.elapsed();
+			let remaining = wait_budget.saturating_sub(elapsed);
+			if sleep_for > remaining || remaining.is_zero() {
+				self.record_rejection(&host, elapsed).await;
+				return Err(HostThrottleRejection {
+					waited: elapsed,
+					retry_after: sleep_for.max(Duration::from_secs(1)),
+					shadow_decision,
+				});
+			}
+			tokio::time::sleep(sleep_for).await;
+		}
+	}
+
+	async fn acquire_with_limit(
+		&self,
+		url: &reqwest::Url,
+		wait_budget: Duration,
+		wait_limit: Duration,
+		inherited_shadow_decision: Option<Option<ProactiveShadowDecision>>,
+		stale_available: bool,
+	) -> Result<HostThrottlePermit, HostThrottleRejection> {
+		let Some(host) = Self::host_key(url) else {
+			return Ok(HostThrottlePermit {
+				waited: Duration::ZERO,
+				throttled: false,
+				shadow_decision: None,
+				prefer_stale: false,
+				_gate: None,
+				_deadline_slot: None,
+			});
+		};
+
+		let started = Instant::now();
+		let max_wait = wait_limit.min(wait_budget);
+		let proactive_config = self.proactive_hosts.get(&host).cloned();
+		let (gate, queue_slots, retry_after, shadow_decision, proactive_wait) = {
+			let mut states = self.states.lock().await;
+			let now = Instant::now();
+			let state = self.state_for_host(&mut states, &host, now);
+			state.last_seen = now;
+			let shadow_wait_before = state.window.shadow_wait_ms;
+			let shadow_decision = if let Some(decision) = inherited_shadow_decision {
+				decision
+			} else if proactive_config.is_some() {
+				Self::observe_proactive_shadow_request(state, now, max_wait, self.queue_capacity)
+			} else {
+				None
+			};
+			let wait_only = inherited_shadow_decision.is_none() && proactive_config.is_some();
+			if wait_only && stale_available {
+				let counter = match shadow_decision {
+					Some(ProactiveShadowDecision::Wait) => {
+						// No upstream send follows, so return the token the Wait decision reserved.
+						if let Some(shadow) = state.proactive_shadow.as_mut() {
+							shadow.tokens += 1.0;
+						}
+						Some(&mut state.window.stale_instead_of_wait)
+					}
+					Some(ProactiveShadowDecision::Reject) => {
+						Some(&mut state.window.stale_instead_of_reject)
+					}
+					_ => None,
+				};
+				if let Some(counter) = counter {
+					*counter = counter.saturating_add(1);
+					return Ok(HostThrottlePermit {
+						waited: Duration::ZERO,
+						throttled: false,
+						shadow_decision,
+						prefer_stale: true,
+						_gate: None,
+						_deadline_slot: None,
+					});
+				}
+			}
+			let proactive_wait =
+				if wait_only && shadow_decision == Some(ProactiveShadowDecision::Wait) {
+					Duration::from_millis(
+						state
+							.window
+							.shadow_wait_ms
+							.saturating_sub(shadow_wait_before),
+					)
+				} else {
+					Duration::ZERO
+				};
+			if state.draining && state.queue_slots.available_permits() >= self.queue_capacity {
+				state.draining = false;
+			}
+			if (state.recovering || state.draining)
+				&& stale_available
+				&& inherited_shadow_decision.is_none()
+			{
+				// Reactive 429 recovery would queue this request behind the cooldown, so serve
+				// stale instead. A Pass decision reserved a virtual token that is not used.
+				if shadow_decision == Some(ProactiveShadowDecision::Pass) {
+					if let Some(shadow) = state.proactive_shadow.as_mut() {
+						shadow.tokens += 1.0;
+					}
+				}
+				state.window.stale_instead_of_cooldown =
+					state.window.stale_instead_of_cooldown.saturating_add(1);
+				return Ok(HostThrottlePermit {
+					waited: Duration::ZERO,
+					throttled: false,
+					shadow_decision,
+					prefer_stale: true,
+					_gate: None,
+					_deadline_slot: None,
+				});
+			}
+			if !state.recovering && !state.draining && proactive_wait.is_zero() {
+				state.window.sends = state.window.sends.saturating_add(1);
+				return Ok(HostThrottlePermit {
+					waited: Duration::ZERO,
+					throttled: false,
+					shadow_decision,
+					prefer_stale: false,
+					_gate: None,
+					_deadline_slot: None,
+				});
+			}
+			(
+				state.gate.clone(),
+				state.queue_slots.clone(),
+				state.cooldown_until.saturating_duration_since(now),
+				shadow_decision,
+				proactive_wait,
+			)
+		};
+		if !proactive_wait.is_zero() {
+			let remaining = wait_budget
+				.saturating_sub(started.elapsed())
+				.min(wait_limit.saturating_sub(started.elapsed()));
+			let sleep_for = proactive_wait.min(remaining);
+			let proactive_waited = if sleep_for.is_zero() {
+				Duration::ZERO
+			} else {
+				let wait_started = Instant::now();
+				tokio::time::sleep(sleep_for).await;
+				wait_started.elapsed()
+			};
+			let result = Box::pin(self.acquire_with_limit(
+				url,
+				wait_budget.saturating_sub(started.elapsed()),
+				wait_limit.saturating_sub(started.elapsed()),
+				Some(shadow_decision),
+				false,
+			))
+			.await;
+			if !proactive_waited.is_zero() {
+				if let Some(state) = self.states.lock().await.get_mut(&host) {
+					state.window.wait_ms = state
+						.window
+						.wait_ms
+						.saturating_add(proactive_waited.as_millis() as u64);
+					if result.as_ref().map_or(true, |permit| !permit.throttled) {
+						state.window.throttled = state.window.throttled.saturating_add(1);
+					}
+				}
+			}
+			return result
+				.map(|mut permit| {
+					permit.waited = permit.waited.saturating_add(proactive_waited);
+					permit.throttled |= !proactive_waited.is_zero();
+					permit
+				})
+				.map_err(|mut rejection| {
+					rejection.waited = rejection.waited.saturating_add(proactive_waited);
+					rejection
+				});
+		}
+		let queue_slots_for_depth = queue_slots.clone();
+		let _queue_slot = match queue_slots.try_acquire_owned() {
+			Ok(slot) => slot,
+			Err(_) => {
+				if let Some(permit) = self
+					.drain_fail_open(&host, started.elapsed(), shadow_decision)
+					.await
+				{
+					return Ok(permit);
+				}
+				self.record_rejection(&host, Duration::ZERO).await;
+				return Err(HostThrottleRejection {
+					waited: Duration::ZERO,
+					retry_after: retry_after.max(Duration::from_secs(1)),
+					shadow_decision,
+				});
+			}
+		};
+		{
+			let queue_depth = self.queue_capacity - queue_slots_for_depth.available_permits();
+			if let Some(state) = self.states.lock().await.get_mut(&host) {
+				state.window.queue_peak = state.window.queue_peak.max(queue_depth);
+			}
+		}
+		let gate_guard = match tokio::time::timeout(max_wait, gate.lock_owned()).await {
+			Ok(guard) => guard,
+			Err(_) => {
+				let waited = started.elapsed();
+				if let Some(permit) = self.drain_fail_open(&host, waited, shadow_decision).await {
+					return Ok(permit);
+				}
+				self.record_rejection(&host, waited).await;
+				return Err(HostThrottleRejection {
+					waited,
+					retry_after: Duration::from_secs(1),
+					shadow_decision,
+				});
+			}
+		};
+		loop {
+			let sleep_for = 'decide: {
+				let mut states = self.states.lock().await;
+				let now = Instant::now();
+				let state = self.state_for_host(&mut states, &host, now);
+				if !state.recovering && state.draining {
+					let refill_seconds = now
+						.saturating_duration_since(state.drain_last_refill)
+						.as_secs_f64();
+					state.drain_tokens = (state.drain_tokens
+						+ refill_seconds * self.recovery_drain_rate_per_second)
+						.min(self.recovery_drain_burst);
+					state.drain_last_refill = now;
+					let waited = started.elapsed();
+					let token_wait = if state.drain_tokens >= 1.0 {
+						Duration::ZERO
+					} else {
+						Duration::from_secs_f64(
+							(1.0 - state.drain_tokens) / self.recovery_drain_rate_per_second,
+						)
+					};
+					// Never turn pacing into a rejection: send once the wait would not fit.
+					let fail_open =
+						token_wait + HOST_THROTTLE_DRAIN_MARGIN > max_wait.saturating_sub(waited);
+					if token_wait.is_zero() || fail_open {
+						if token_wait.is_zero() {
+							state.drain_tokens -= 1.0;
+							state.window.drain_waited = state.window.drain_waited.saturating_add(1);
+						} else {
+							state.window.drain_fail_open =
+								state.window.drain_fail_open.saturating_add(1);
+						}
+						// Only this request is left in the queue.
+						if self.queue_capacity - state.queue_slots.available_permits() <= 1 {
+							state.draining = false;
+						}
+						state.window.sends = state.window.sends.saturating_add(1);
+						state.window.throttled = state.window.throttled.saturating_add(1);
+						state.window.wait_ms = state
+							.window
+							.wait_ms
+							.saturating_add(waited.as_millis() as u64);
+						return Ok(HostThrottlePermit {
+							waited,
+							throttled: true,
+							shadow_decision,
+							prefer_stale: false,
+							_gate: None,
+							_deadline_slot: None,
+						});
+					}
+					break 'decide token_wait;
+				}
+				if !state.recovering {
+					let waited = started.elapsed();
+					state.window.sends = state.window.sends.saturating_add(1);
+					state.window.throttled = state.window.throttled.saturating_add(1);
+					state.window.wait_ms = state
+						.window
+						.wait_ms
+						.saturating_add(waited.as_millis() as u64);
+					return Ok(HostThrottlePermit {
+						waited,
+						throttled: true,
+						shadow_decision,
+						prefer_stale: false,
+						_gate: None,
+						_deadline_slot: None,
+					});
+				}
+				let refill_seconds = now
+					.saturating_duration_since(state.last_refill)
+					.as_secs_f64();
+				state.tokens =
+					(state.tokens + refill_seconds * state.rate_per_second).min(self.burst);
+				state.last_refill = now;
+				state.last_seen = now;
+
+				if now >= state.cooldown_until && state.tokens >= 1.0 {
+					state.tokens -= 1.0;
+					let waited = started.elapsed();
+					state.window.sends = state.window.sends.saturating_add(1);
+					state.window.throttled = state.window.throttled.saturating_add(1);
+					state.window.wait_ms = state
+						.window
+						.wait_ms
+						.saturating_add(waited.as_millis() as u64);
+					return Ok(HostThrottlePermit {
+						waited,
+						throttled: true,
+						shadow_decision,
+						prefer_stale: false,
+						_gate: Some(gate_guard),
+						_deadline_slot: None,
+					});
+				}
+
+				let cooldown_wait = state.cooldown_until.saturating_duration_since(now);
+				let token_wait = if state.tokens >= 1.0 {
+					Duration::ZERO
+				} else {
+					Duration::from_secs_f64((1.0 - state.tokens) / state.rate_per_second)
+				};
+				cooldown_wait.max(token_wait)
+			};
+
+			let elapsed = started.elapsed();
+			let remaining = max_wait.saturating_sub(elapsed);
+			if sleep_for > remaining || remaining.is_zero() {
+				self.record_rejection(&host, elapsed).await;
+				return Err(HostThrottleRejection {
+					waited: elapsed,
+					retry_after: sleep_for.max(Duration::from_secs(1)),
+					shadow_decision,
+				});
+			}
+			tokio::time::sleep(sleep_for).await;
+		}
+	}
+
+	async fn observe_response_with_shadow(
+		&self,
+		url: &reqwest::Url,
+		status: reqwest::StatusCode,
+		headers: &reqwest::header::HeaderMap,
+		was_throttled: bool,
+		shadow_decision: Option<ProactiveShadowDecision>,
+	) {
+		let Some(host) = Self::host_key(url) else {
+			return;
+		};
+
+		let mut states = self.states.lock().await;
+		let now = Instant::now();
+		let proactive_config = self.proactive_hosts.get(&host).cloned();
+		let state = self.state_for_host(&mut states, &host, now);
+		state.last_seen = now;
+		if let Some(config) = &proactive_config {
+			Self::observe_proactive_shadow_response(
+				&host,
+				state,
+				config,
+				status,
+				now,
+				parse_retry_after(headers).unwrap_or(HOST_THROTTLE_FALLBACK_COOLDOWN),
+				shadow_decision,
+			);
+		}
+		if status.is_success() {
+			state.window.responses_2xx = state.window.responses_2xx.saturating_add(1);
+		} else if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+			state.window.responses_429 = state.window.responses_429.saturating_add(1);
+		} else {
+			state.window.responses_other = state.window.responses_other.saturating_add(1);
+		}
+		if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+			let starts_new_cooldown = !state.recovering || now >= state.cooldown_until;
+			state.recovering = true;
+			state.recovery_successes = 0;
+			if !starts_new_cooldown {
+				return;
+			}
+			state.consecutive_429 = state.consecutive_429.saturating_add(1);
+			state.rate_per_second = (state.rate_per_second * 0.5).max(self.min_rate_per_second);
+			state.tokens = 1.0;
+			let retry_after = parse_retry_after(headers).unwrap_or_else(|| {
+				let shift = state.consecutive_429.saturating_sub(1).min(4);
+				let exponential = (HOST_THROTTLE_FALLBACK_COOLDOWN * (1 << shift))
+					.min(HOST_THROTTLE_MAX_COOLDOWN);
+				let jitter_ms = SystemTime::now()
+					.duration_since(SystemTime::UNIX_EPOCH)
+					.unwrap_or_default()
+					.subsec_millis() as u64;
+				exponential + Duration::from_millis(jitter_ms)
+			});
+			state.cooldown_until = state.cooldown_until.max(now + retry_after);
+			let snapshot = RateLimitHeaderSnapshot::from_headers(headers);
+			tracing::warn!(
+				host,
+				cooldown_ms = retry_after.as_millis() as u64,
+				rate_per_second = state.rate_per_second,
+				consecutive_429 = state.consecutive_429,
+				retry_after = snapshot.retry_after.as_deref().unwrap_or(""),
+				retry_after_ms = snapshot.retry_after_ms.unwrap_or(0),
+				retry_after_valid = snapshot.retry_after_ms.is_some(),
+				ratelimit_limit = snapshot.ratelimit_limit.as_deref().unwrap_or(""),
+				ratelimit_remaining = snapshot.ratelimit_remaining.as_deref().unwrap_or(""),
+				ratelimit_reset = snapshot.ratelimit_reset.as_deref().unwrap_or(""),
+				ratelimit_policy = snapshot.ratelimit_policy.as_deref().unwrap_or(""),
+				x_ratelimit_limit = snapshot.x_ratelimit_limit.as_deref().unwrap_or(""),
+				x_ratelimit_remaining = snapshot.x_ratelimit_remaining.as_deref().unwrap_or(""),
+				x_ratelimit_reset = snapshot.x_ratelimit_reset.as_deref().unwrap_or(""),
+				server = snapshot.server.as_deref().unwrap_or(""),
+				cf_ray = snapshot.cf_ray.as_deref().unwrap_or(""),
+				"host throttle cooldown activated"
+			);
+		} else if status.is_success()
+			&& state.recovering
+			&& was_throttled
+			// A success during the cooldown comes from a request sent before the 429, so it
+			// says nothing about whether the host accepts requests again.
+			&& now >= state.cooldown_until
+		{
+			state.consecutive_429 = 0;
+			state.recovery_successes = state.recovery_successes.saturating_add(1);
+			if state.recovery_successes >= HOST_THROTTLE_RECOVERY_SUCCESSES {
+				state.recovering = false;
+				state.rate_per_second = self.max_rate_per_second;
+				state.tokens = self.burst;
+				// Release the queue built up during recovery gradually instead of all at once.
+				if self.recovery_drain_rate_per_second > 0.0
+					&& state.queue_slots.available_permits() < self.queue_capacity
+				{
+					state.draining = true;
+					state.drain_tokens = self.recovery_drain_burst;
+					state.drain_last_refill = now;
+				}
+			}
+		}
+	}
+
+	#[cfg(test)]
+	async fn observe_response(
+		&self,
+		url: &reqwest::Url,
+		status: reqwest::StatusCode,
+		headers: &reqwest::header::HeaderMap,
+		was_throttled: bool,
+	) {
+		let shadow_decision = Self::host_key(url)
+			.filter(|host| self.proactive_hosts.contains_key(host))
+			.map(|_| ProactiveShadowDecision::Pass);
+		self.observe_response_with_shadow(url, status, headers, was_throttled, shadow_decision)
+			.await;
+	}
+
+	#[cfg(test)]
+	async fn rate_for(&self, url: &reqwest::Url) -> Option<f64> {
+		let host = Self::host_key(url)?;
+		self.states
+			.lock()
+			.await
+			.get(&host)
+			.map(|state| state.rate_per_second)
+	}
+
+	#[cfg(test)]
+	async fn is_recovering(&self, url: &reqwest::Url) -> bool {
+		let Some(host) = Self::host_key(url) else {
+			return false;
+		};
+		self.states
+			.lock()
+			.await
+			.get(&host)
+			.is_some_and(|state| state.recovering)
+	}
+}
+
+fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+	let value = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?;
+	if let Ok(seconds) = value.trim().parse::<u64>() {
+		return (seconds > 0).then(|| Duration::from_secs(seconds));
+	}
+	let retry_at = httpdate::parse_http_date(value).ok()?;
+	let duration = retry_at.duration_since(SystemTime::now()).ok()?;
+	(!duration.is_zero()).then_some(duration)
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct RateLimitHeaderSnapshot {
+	retry_after: Option<String>,
+	retry_after_ms: Option<u64>,
+	ratelimit_limit: Option<String>,
+	ratelimit_remaining: Option<String>,
+	ratelimit_reset: Option<String>,
+	ratelimit_policy: Option<String>,
+	x_ratelimit_limit: Option<String>,
+	x_ratelimit_remaining: Option<String>,
+	x_ratelimit_reset: Option<String>,
+	server: Option<String>,
+	cf_ray: Option<String>,
+}
+
+impl RateLimitHeaderSnapshot {
+	fn from_headers(headers: &reqwest::header::HeaderMap) -> Self {
+		fn value(headers: &reqwest::header::HeaderMap, name: &'static str) -> Option<String> {
+			headers
+				.get(name)
+				.and_then(|value| value.to_str().ok())
+				.map(|value| value.chars().take(256).collect())
+		}
+
+		Self {
+			retry_after: value(headers, "retry-after"),
+			retry_after_ms: parse_retry_after(headers)
+				.map(|duration| duration.as_millis().min(u128::from(u64::MAX)) as u64),
+			ratelimit_limit: value(headers, "ratelimit-limit"),
+			ratelimit_remaining: value(headers, "ratelimit-remaining"),
+			ratelimit_reset: value(headers, "ratelimit-reset"),
+			ratelimit_policy: value(headers, "ratelimit-policy"),
+			x_ratelimit_limit: value(headers, "x-ratelimit-limit"),
+			x_ratelimit_remaining: value(headers, "x-ratelimit-remaining"),
+			x_ratelimit_reset: value(headers, "x-ratelimit-reset"),
+			server: value(headers, "server"),
+			cf_ray: value(headers, "cf-ray"),
+		}
+	}
+}
+
+fn log_upstream_429(url: &reqwest::Url, headers: &reqwest::header::HeaderMap) {
+	let snapshot = RateLimitHeaderSnapshot::from_headers(headers);
+	tracing::warn!(
+		target_host = url.host_str().unwrap_or("unknown"),
+		retry_after = snapshot.retry_after.as_deref().unwrap_or(""),
+		retry_after_ms = snapshot.retry_after_ms.unwrap_or(0),
+		retry_after_valid = snapshot.retry_after_ms.is_some(),
+		ratelimit_limit = snapshot.ratelimit_limit.as_deref().unwrap_or(""),
+		ratelimit_remaining = snapshot.ratelimit_remaining.as_deref().unwrap_or(""),
+		ratelimit_reset = snapshot.ratelimit_reset.as_deref().unwrap_or(""),
+		ratelimit_policy = snapshot.ratelimit_policy.as_deref().unwrap_or(""),
+		x_ratelimit_limit = snapshot.x_ratelimit_limit.as_deref().unwrap_or(""),
+		x_ratelimit_remaining = snapshot.x_ratelimit_remaining.as_deref().unwrap_or(""),
+		x_ratelimit_reset = snapshot.x_ratelimit_reset.as_deref().unwrap_or(""),
+		server = snapshot.server.as_deref().unwrap_or(""),
+		cf_ray = snapshot.cf_ray.as_deref().unwrap_or(""),
+		"upstream 429 response headers"
+	);
+}
+
+/// Records the deadline fallback result and decides what to do when it timed out.
+/// Returns true when the request should be sent without a send slot (fail-open)
+/// instead of answering 503. `already_failed_open` is true when this request was
+/// already sent once this way: a second send would land in the same cooldown.
+async fn record_deadline_fallback(
+	throttle: &HostThrottle,
+	url: &reqwest::Url,
+	metric_host: &str,
+	stats: &GlobalStats,
+	context: DeadlineFallbackContext,
+	fallback: &Result<HostThrottlePermit, HostThrottleRejection>,
+	already_failed_open: bool,
+) -> bool {
+	if fallback.is_err() && !already_failed_open && throttle.try_fail_open(url).await {
+		stats.observe_deadline_fallback_fail_open(metric_host);
+		true
+	} else {
+		stats.observe_deadline_fallback(fallback, context, metric_host);
+		false
+	}
+}
+
+fn throttle_wait_budget(config: &ConfigFile, request_started: Instant) -> Duration {
+	let request_timeout = Duration::from_millis(config.timeout);
+	let fetch_reserve = Duration::from_millis(config.connect_timeout_ms.min(config.timeout));
+	request_timeout
+		.saturating_sub(request_started.elapsed())
+		.saturating_sub(fetch_reserve)
+}
+
+fn throttle_deadline_fallback_budget(config: &ConfigFile, request_started: Instant) -> Duration {
+	let request_timeout = Duration::from_millis(config.timeout);
+	let fetch_reserve =
+		Duration::from_millis(config.connect_timeout_ms.min(config.timeout).div_ceil(2));
+	request_timeout
+		.saturating_sub(request_started.elapsed())
+		.saturating_sub(fetch_reserve)
+}
+
+fn response_retry_after(wait: Duration) -> axum::http::HeaderValue {
+	let seconds = wait
+		.as_secs()
+		.saturating_add(u64::from(wait.subsec_nanos() > 0))
+		.max(1);
+	axum::http::HeaderValue::from_str(&seconds.to_string())
+		.unwrap_or_else(|_| axum::http::HeaderValue::from_static("1"))
+}
+
 struct OtlpMetrics {
 	requests: Counter<u64>,
 	errors: Counter<u64>,
-	domain_requests: Counter<u64>,
+	caller_domain_requests: Counter<u64>,
+	target_domain_requests: Counter<u64>,
 	requests_active: UpDownCounter<i64>,
 	upstream_responses: Counter<u64>,
 	request_duration: Histogram<f64>,
@@ -51,6 +2498,12 @@ struct OtlpMetrics {
 	cache_capacity_bytes: Gauge<u64>,
 	cache_capacity_evictions: Counter<u64>,
 	cache_expired_evictions: Counter<u64>,
+	source_cache_requests: Counter<u64>,
+	source_cache_writes: Counter<u64>,
+	source_cache_rescues: Counter<u64>,
+	source_cache_disk_read_bytes: Counter<u64>,
+	source_cache_disk_write_bytes: Counter<u64>,
+	source_cache_expired_removals: Counter<u64>,
 	singleflight_active: Gauge<u64>,
 	static_requests: Counter<u64>,
 	downloads_active: Gauge<u64>,
@@ -66,13 +2519,16 @@ struct OtlpMetrics {
 	passthrough: Counter<u64>,
 	processing_errors: Counter<u64>,
 	fetch_errors: Counter<u64>,
+	host_throttle_requests: Counter<u64>,
+	host_throttle_wait_duration: Histogram<f64>,
 	fetch_retry_attempts: Counter<u64>,
+	connect_breaker_events: Counter<u64>,
 	fetch_retry_successes: Counter<u64>,
+	upstream_429_rescue_outcomes: Counter<u64>,
+	host_throttle_deadline_fallback_outcomes: Counter<u64>,
 	dns_cache_requests: Counter<u64>,
 	dns_cache_entries: Gauge<u64>,
 	dns_cache_capacity_entries: Gauge<u64>,
-	dns_retry_attempts: Counter<u64>,
-	dns_retry_successes: Counter<u64>,
 	stale_served: Counter<u64>,
 	animations: Counter<u64>,
 	animation_frames: Counter<u64>,
@@ -86,8 +2542,11 @@ impl OtlpMetrics {
 		Self {
 			requests: meter.u64_counter("media_proxy_requests_total").build(),
 			errors: meter.u64_counter("media_proxy_errors_total").build(),
-			domain_requests: meter
-				.u64_counter("media_proxy_domain_requests_total")
+			caller_domain_requests: meter
+				.u64_counter("media_proxy_caller_domain_requests_total")
+				.build(),
+			target_domain_requests: meter
+				.u64_counter("media_proxy_target_domain_requests_total")
 				.build(),
 			requests_active: meter
 				.i64_up_down_counter("media_proxy_requests_active")
@@ -124,6 +2583,24 @@ impl OtlpMetrics {
 			cache_expired_evictions: meter
 				.u64_counter("media_proxy_cache_expired_evictions_total")
 				.build(),
+			source_cache_requests: meter
+				.u64_counter("media_proxy_source_cache_requests_total")
+				.build(),
+			source_cache_writes: meter
+				.u64_counter("media_proxy_source_cache_writes_total")
+				.build(),
+			source_cache_rescues: meter
+				.u64_counter("media_proxy_source_cache_rescues_total")
+				.build(),
+			source_cache_disk_read_bytes: meter
+				.u64_counter("media_proxy_source_cache_disk_read_bytes_total")
+				.build(),
+			source_cache_disk_write_bytes: meter
+				.u64_counter("media_proxy_source_cache_disk_write_bytes_total")
+				.build(),
+			source_cache_expired_removals: meter
+				.u64_counter("media_proxy_source_cache_expired_removals_total")
+				.build(),
 			singleflight_active: meter.u64_gauge("media_proxy_singleflight_active").build(),
 			static_requests: meter
 				.u64_counter("media_proxy_static_requests_total")
@@ -143,11 +2620,27 @@ impl OtlpMetrics {
 				.u64_counter("media_proxy_processing_errors_total")
 				.build(),
 			fetch_errors: meter.u64_counter("media_proxy_fetch_errors_total").build(),
+			host_throttle_requests: meter
+				.u64_counter("media_proxy_host_throttle_requests_total")
+				.build(),
+			host_throttle_wait_duration: duration_histogram(
+				&meter,
+				"media_proxy_host_throttle_wait_duration",
+			),
 			fetch_retry_attempts: meter
 				.u64_counter("media_proxy_fetch_retry_attempts_total")
 				.build(),
+			connect_breaker_events: meter
+				.u64_counter("media_proxy_connect_breaker_events_total")
+				.build(),
 			fetch_retry_successes: meter
 				.u64_counter("media_proxy_fetch_retry_successes_total")
+				.build(),
+			upstream_429_rescue_outcomes: meter
+				.u64_counter("media_proxy_upstream_429_rescue_outcomes_total")
+				.build(),
+			host_throttle_deadline_fallback_outcomes: meter
+				.u64_counter("media_proxy_host_throttle_deadline_fallback_outcomes_total")
 				.build(),
 			dns_cache_requests: meter
 				.u64_counter("media_proxy_dns_cache_requests_total")
@@ -155,12 +2648,6 @@ impl OtlpMetrics {
 			dns_cache_entries: meter.u64_gauge("media_proxy_dns_cache_entries").build(),
 			dns_cache_capacity_entries: meter
 				.u64_gauge("media_proxy_dns_cache_capacity_entries")
-				.build(),
-			dns_retry_attempts: meter
-				.u64_counter("media_proxy_dns_retry_attempts_total")
-				.build(),
-			dns_retry_successes: meter
-				.u64_counter("media_proxy_dns_retry_successes_total")
 				.build(),
 			stale_served: meter.u64_counter("media_proxy_stale_served_total").build(),
 			animations: meter.u64_counter("media_proxy_animations_total").build(),
@@ -190,10 +2677,16 @@ impl OtlpMetrics {
 	}
 
 	fn record_domains(&self, caller_domain: &str, target_domain: &str, is_error: bool) {
-		self.domain_requests.add(
+		self.caller_domain_requests.add(
 			1,
 			&[
 				KeyValue::new("caller_domain", caller_domain.to_owned()),
+				KeyValue::new("error", is_error),
+			],
+		);
+		self.target_domain_requests.add(
+			1,
+			&[
 				KeyValue::new("target_domain", target_domain.to_owned()),
 				KeyValue::new("error", is_error),
 			],
@@ -289,7 +2782,7 @@ impl OtlpMetrics {
 		&self,
 		snapshot: ResourceSnapshot,
 		eviction_deltas: (u64, u64),
-		dns_retry_deltas: (u64, u64),
+		source_cache_deltas: (u64, u64, u64),
 	) {
 		self.cache_entries.record(snapshot.cache_entries, &[]);
 		self.cache_bytes.record(snapshot.cache_bytes, &[]);
@@ -297,6 +2790,12 @@ impl OtlpMetrics {
 			.record(snapshot.cache_capacity_bytes, &[]);
 		self.cache_capacity_evictions.add(eviction_deltas.0, &[]);
 		self.cache_expired_evictions.add(eviction_deltas.1, &[]);
+		self.source_cache_disk_read_bytes
+			.add(source_cache_deltas.0, &[]);
+		self.source_cache_disk_write_bytes
+			.add(source_cache_deltas.1, &[]);
+		self.source_cache_expired_removals
+			.add(source_cache_deltas.2, &[]);
 		self.singleflight_active
 			.record(snapshot.singleflight_active, &[]);
 		self.downloads_active.record(snapshot.downloads_active, &[]);
@@ -311,8 +2810,6 @@ impl OtlpMetrics {
 			.record(snapshot.dns_cache_entries, &[]);
 		self.dns_cache_capacity_entries
 			.record(snapshot.dns_cache_capacity_entries, &[]);
-		self.dns_retry_attempts.add(dns_retry_deltas.0, &[]);
-		self.dns_retry_successes.add(dns_retry_deltas.1, &[]);
 		self.uptime.record(snapshot.uptime_seconds, &[]);
 	}
 }
@@ -360,9 +2857,10 @@ fn record_resource_metrics(
 	buffer_budget: &Semaphore,
 	buffer_limit: usize,
 	cache_capacity_bytes: u64,
+	source_cache: Option<&source_cache::SourceCache>,
 	process_started: Instant,
 	previous_evictions: &mut (u64, u64),
-	previous_dns_retries: &mut (u64, u64),
+	previous_source_cache_stats: &mut source_cache::SourceCacheStats,
 ) {
 	let (cache_entries, cache_bytes) = response_cache.stats();
 	let cumulative_evictions = response_cache.cumulative_evictions();
@@ -371,16 +2869,19 @@ fn record_resource_metrics(
 		cumulative_evictions.1.saturating_sub(previous_evictions.1),
 	);
 	*previous_evictions = cumulative_evictions;
-	let cumulative_dns_retries = dns_cache.cumulative_retries();
-	let dns_retry_deltas = (
-		cumulative_dns_retries
-			.0
-			.saturating_sub(previous_dns_retries.0),
-		cumulative_dns_retries
-			.1
-			.saturating_sub(previous_dns_retries.1),
+	let source_cache_stats = source_cache.map(|cache| cache.stats()).unwrap_or_default();
+	let source_cache_deltas = (
+		source_cache_stats
+			.disk_read_bytes
+			.saturating_sub(previous_source_cache_stats.disk_read_bytes),
+		source_cache_stats
+			.disk_write_bytes
+			.saturating_sub(previous_source_cache_stats.disk_write_bytes),
+		source_cache_stats
+			.expired_removals
+			.saturating_sub(previous_source_cache_stats.expired_removals),
 	);
-	*previous_dns_retries = cumulative_dns_retries;
+	*previous_source_cache_stats = source_cache_stats;
 	metrics.record_resource_snapshot(
 		ResourceSnapshot {
 			cache_entries: cache_entries as u64,
@@ -400,12 +2901,23 @@ fn record_resource_metrics(
 			uptime_seconds: process_started.elapsed().as_secs_f64(),
 		},
 		eviction_deltas,
-		dns_retry_deltas,
+		source_cache_deltas,
 	);
 }
 
+const DURATION_HISTOGRAM_BOUNDARIES: &[f64] = &[
+	0.0, 0.001, 0.002, 0.003, 0.004, 0.005, 0.006, 0.007, 0.008, 0.009, 0.01, 0.02, 0.03, 0.04,
+	0.05, 0.06, 0.07, 0.08, 0.09, 0.1, 0.15, 0.2, 0.25, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0,
+	1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 12.5, 15.0, 20.0, 25.0, 35.0,
+	50.0, 75.0, 100.0, 150.0, 250.0,
+];
+
 fn duration_histogram(meter: &opentelemetry::metrics::Meter, name: &'static str) -> Histogram<f64> {
-	meter.f64_histogram(name).with_unit("s").build()
+	meter
+		.f64_histogram(name)
+		.with_unit("s")
+		.with_boundaries(DURATION_HISTOGRAM_BOUNDARIES.to_vec())
+		.build()
 }
 
 fn status_class(status: u16) -> &'static str {
@@ -454,6 +2966,8 @@ fn fetch_error_category(detail: &str) -> &'static str {
 		"timeout" => "timeout",
 		"reset" => "reset",
 		"body" => "body",
+		"throttle" => "throttle",
+		"breaker" => "breaker",
 		_ => "other",
 	}
 }
@@ -466,14 +2980,32 @@ struct GlobalStats {
 	errors: AtomicU64,
 	cache_hits: AtomicU64,
 	cache_misses: AtomicU64,
+	cache_evicted_reaccesses: AtomicU64,
 	ferr_connect: AtomicU64,
 	ferr_timeout: AtomicU64,
 	ferr_dns: AtomicU64,
 	ferr_reset: AtomicU64,
 	ferr_body: AtomicU64,
+	ferr_throttle: AtomicU64,
 	ferr_other: AtomicU64,
+	ferr_breaker: AtomicU64,
+	throttle_passed: AtomicU64,
+	throttle_waited: AtomicU64,
+	throttle_rejected: AtomicU64,
+	throttle_wait_ms: AtomicU64,
+	throttle_wait_max_ms: AtomicU64,
 	retry_attempts: AtomicU64,
 	retry_saved: AtomicU64,
+	upstream_429_rescue_attempts: AtomicU64,
+	upstream_429_retry_saved: AtomicU64,
+	upstream_429_stale_saved: AtomicU64,
+	upstream_429_unrescued: AtomicU64,
+	throttle_deadline_fallback_attempts: AtomicU64,
+	throttle_deadline_fallback_acquired: AtomicU64,
+	throttle_initial_wait_timeouts: AtomicU64,
+	throttle_429_retry_wait_timeouts: AtomicU64,
+	throttle_connect_retry_wait_timeouts: AtomicU64,
+	throttle_wait_fail_open: AtomicU64,
 	http1_responses: AtomicU64,
 	http2_responses: AtomicU64,
 	cache_stale_served: AtomicU64,
@@ -524,14 +3056,32 @@ impl GlobalStats {
 			errors: AtomicU64::new(0),
 			cache_hits: AtomicU64::new(0),
 			cache_misses: AtomicU64::new(0),
+			cache_evicted_reaccesses: AtomicU64::new(0),
 			ferr_connect: AtomicU64::new(0),
 			ferr_timeout: AtomicU64::new(0),
 			ferr_dns: AtomicU64::new(0),
 			ferr_reset: AtomicU64::new(0),
 			ferr_body: AtomicU64::new(0),
+			ferr_throttle: AtomicU64::new(0),
 			ferr_other: AtomicU64::new(0),
+			ferr_breaker: AtomicU64::new(0),
+			throttle_passed: AtomicU64::new(0),
+			throttle_waited: AtomicU64::new(0),
+			throttle_rejected: AtomicU64::new(0),
+			throttle_wait_ms: AtomicU64::new(0),
+			throttle_wait_max_ms: AtomicU64::new(0),
 			retry_attempts: AtomicU64::new(0),
 			retry_saved: AtomicU64::new(0),
+			upstream_429_rescue_attempts: AtomicU64::new(0),
+			upstream_429_retry_saved: AtomicU64::new(0),
+			upstream_429_stale_saved: AtomicU64::new(0),
+			upstream_429_unrescued: AtomicU64::new(0),
+			throttle_deadline_fallback_attempts: AtomicU64::new(0),
+			throttle_deadline_fallback_acquired: AtomicU64::new(0),
+			throttle_initial_wait_timeouts: AtomicU64::new(0),
+			throttle_429_retry_wait_timeouts: AtomicU64::new(0),
+			throttle_connect_retry_wait_timeouts: AtomicU64::new(0),
+			throttle_wait_fail_open: AtomicU64::new(0),
 			http1_responses: AtomicU64::new(0),
 			http2_responses: AtomicU64::new(0),
 			cache_stale_served: AtomicU64::new(0),
@@ -590,14 +3140,16 @@ impl GlobalStats {
 		)
 	}
 	/// fetch_err カウンタをリセットし値を返す。
-	fn swap_reset_ferr(&self) -> (u64, u64, u64, u64, u64, u64) {
+	fn swap_reset_ferr(&self) -> (u64, u64, u64, u64, u64, u64, u64, u64) {
 		(
 			self.ferr_connect.swap(0, Ordering::Relaxed),
 			self.ferr_timeout.swap(0, Ordering::Relaxed),
 			self.ferr_dns.swap(0, Ordering::Relaxed),
 			self.ferr_reset.swap(0, Ordering::Relaxed),
 			self.ferr_body.swap(0, Ordering::Relaxed),
+			self.ferr_throttle.swap(0, Ordering::Relaxed),
 			self.ferr_other.swap(0, Ordering::Relaxed),
+			self.ferr_breaker.swap(0, Ordering::Relaxed),
 		)
 	}
 	/// retry カウンタをリセットし値を返す。
@@ -632,12 +3184,163 @@ impl GlobalStats {
 			"body" => {
 				self.ferr_body.fetch_add(1, Ordering::Relaxed);
 			}
+			"throttle" => {
+				self.ferr_throttle.fetch_add(1, Ordering::Relaxed);
+			}
+			"breaker" => {
+				self.ferr_breaker.fetch_add(1, Ordering::Relaxed);
+			}
 			_ => {
 				self.ferr_other.fetch_add(1, Ordering::Relaxed);
 			}
 		}
 	}
+	fn observe_host_throttle(
+		&self,
+		result: &Result<HostThrottlePermit, HostThrottleRejection>,
+		host: &str,
+	) {
+		if result.as_ref().is_ok_and(|permit| permit.prefer_stale) {
+			return;
+		}
+		let (outcome, wait) = match result {
+			Ok(permit) if !permit.throttled => {
+				self.throttle_passed.fetch_add(1, Ordering::Relaxed);
+				("passed", permit.waited)
+			}
+			Ok(permit) => {
+				self.throttle_waited.fetch_add(1, Ordering::Relaxed);
+				("waited", permit.waited)
+			}
+			Err(rejection) => {
+				self.throttle_rejected.fetch_add(1, Ordering::Relaxed);
+				("rejected", rejection.waited)
+			}
+		};
+		let wait_ms = wait.as_millis() as u64;
+		self.throttle_wait_ms.fetch_add(wait_ms, Ordering::Relaxed);
+		self.throttle_wait_max_ms
+			.fetch_max(wait_ms, Ordering::Relaxed);
+		if let Some(metrics) = &self.otlp {
+			let attributes = [
+				KeyValue::new("result", outcome),
+				KeyValue::new("host", host.to_owned()),
+			];
+			metrics.host_throttle_requests.add(1, &attributes);
+			metrics
+				.host_throttle_wait_duration
+				.record(wait.as_secs_f64(), &attributes);
+		}
+	}
+	fn observe_connect_breaker(&self, event: &'static str) {
+		if let Some(metrics) = &self.otlp {
+			metrics
+				.connect_breaker_events
+				.add(1, &[KeyValue::new("event", event)]);
+		}
+	}
+	fn start_upstream_429_rescue(&self) {
+		self.upstream_429_rescue_attempts
+			.fetch_add(1, Ordering::Relaxed);
+	}
+	fn complete_upstream_429_rescue(&self, result: &'static str, host: &str) {
+		let counter = match result {
+			"retry_success" => &self.upstream_429_retry_saved,
+			"stale" => &self.upstream_429_stale_saved,
+			_ => &self.upstream_429_unrescued,
+		};
+		counter.fetch_add(1, Ordering::Relaxed);
+		if let Some(metrics) = &self.otlp {
+			metrics.upstream_429_rescue_outcomes.add(
+				1,
+				&[
+					KeyValue::new("result", result),
+					KeyValue::new("host", host.to_owned()),
+				],
+			);
+		}
+	}
+	fn record_source_cache_request(&self, result: &'static str) {
+		if let Some(metrics) = &self.otlp {
+			metrics
+				.source_cache_requests
+				.add(1, &[KeyValue::new("result", result)]);
+		}
+	}
+	fn record_source_cache_write(&self, accepted: bool) {
+		if let Some(metrics) = &self.otlp {
+			metrics.source_cache_writes.add(
+				1,
+				&[KeyValue::new(
+					"result",
+					if accepted { "accepted" } else { "rejected" },
+				)],
+			);
+		}
+	}
+	fn record_source_cache_rescue(&self, reason: &'static str, served: bool) {
+		if let Some(metrics) = &self.otlp {
+			metrics.source_cache_rescues.add(
+				1,
+				&[
+					KeyValue::new("reason", reason),
+					KeyValue::new("result", if served { "served" } else { "failed" }),
+				],
+			);
+		}
+	}
+
+	fn observe_deadline_fallback<T>(
+		&self,
+		result: &Result<T, HostThrottleRejection>,
+		context: DeadlineFallbackContext,
+		host: &str,
+	) {
+		self.throttle_deadline_fallback_attempts
+			.fetch_add(1, Ordering::Relaxed);
+		let outcome = if result.is_ok() {
+			self.throttle_deadline_fallback_acquired
+				.fetch_add(1, Ordering::Relaxed);
+			"acquired"
+		} else {
+			match context {
+				DeadlineFallbackContext::Initial => &self.throttle_initial_wait_timeouts,
+				DeadlineFallbackContext::Upstream429Retry => &self.throttle_429_retry_wait_timeouts,
+				DeadlineFallbackContext::ConnectRetry => &self.throttle_connect_retry_wait_timeouts,
+			}
+			.fetch_add(1, Ordering::Relaxed);
+			context.timeout_result()
+		};
+		if let Some(metrics) = &self.otlp {
+			metrics.host_throttle_deadline_fallback_outcomes.add(
+				1,
+				&[
+					KeyValue::new("result", outcome),
+					KeyValue::new("host", host.to_owned()),
+				],
+			);
+		}
+	}
+	/// A request whose wait budget ran out is sent anyway instead of answering 503.
+	fn observe_deadline_fallback_fail_open(&self, host: &str) {
+		self.throttle_deadline_fallback_attempts
+			.fetch_add(1, Ordering::Relaxed);
+		self.throttle_wait_fail_open.fetch_add(1, Ordering::Relaxed);
+		if let Some(metrics) = &self.otlp {
+			metrics.host_throttle_deadline_fallback_outcomes.add(
+				1,
+				&[
+					KeyValue::new("result", "fail_open"),
+					KeyValue::new("host", host.to_owned()),
+				],
+			);
+		}
+	}
 	fn observe_request(&self, timings: &PhaseTimings, is_static_path: bool) {
+		if matches!(timings.cache_result, Some(CacheResult::Evicted)) {
+			self.cache_evicted_reaccesses
+				.fetch_add(1, Ordering::Relaxed);
+		}
 		let dl_wait_ms = timings.dl_wait.as_millis() as u64;
 		let cpu_wait_ms = timings.cpu_wait.as_millis() as u64;
 		self.dl_wait_ms.fetch_add(dl_wait_ms, Ordering::Relaxed);
@@ -662,7 +3365,7 @@ impl GlobalStats {
 				Some(CacheResult::Hit) => {
 					self.static_hits.fetch_add(1, Ordering::Relaxed);
 				}
-				Some(CacheResult::Miss) => {
+				Some(CacheResult::Miss | CacheResult::Evicted) => {
 					self.static_misses.fetch_add(1, Ordering::Relaxed);
 				}
 				Some(CacheResult::Joined) => {
@@ -753,6 +3456,46 @@ impl GlobalStats {
 	}
 }
 
+struct Upstream429RescueGuard {
+	stats: Arc<GlobalStats>,
+	pending: bool,
+	host: String,
+}
+
+impl Upstream429RescueGuard {
+	fn new(stats: Arc<GlobalStats>) -> Self {
+		Self {
+			stats,
+			pending: false,
+			host: METRIC_HOST_OTHER.to_owned(),
+		}
+	}
+
+	fn start(&mut self, host: String) {
+		if !self.pending {
+			self.pending = true;
+			self.stats.start_upstream_429_rescue();
+			self.host = host;
+		}
+	}
+
+	fn complete(&mut self, result: &'static str) {
+		if self.pending {
+			self.pending = false;
+			self.stats.complete_upstream_429_rescue(result, &self.host);
+		}
+	}
+}
+
+impl Drop for Upstream429RescueGuard {
+	fn drop(&mut self) {
+		if self.pending {
+			self.stats
+				.complete_upstream_429_rescue("unrescued", &self.host);
+		}
+	}
+}
+
 type AppState = (
 	reqwest::Client,
 	Arc<ConfigFile>,
@@ -765,6 +3508,10 @@ type AppState = (
 	Arc<Semaphore>,
 	Arc<Semaphore>,
 	Arc<GlobalStats>,
+	Option<Arc<HostThrottle>>,
+	Arc<cache::NegativeCache>,
+	Option<Arc<source_cache::SourceCache>>,
+	Option<Arc<connect_breaker::ConnectBreaker>>,
 );
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -801,6 +3548,15 @@ pub struct ConfigFile {
 	/// キャッシュTTL(秒、既定3600)。
 	#[serde(default = "default_cache_ttl_secs")]
 	cache_ttl_secs: u64,
+	/// 上流404のネガティブキャッシュTTL(秒、既定3600)。0で無効。
+	#[serde(default = "default_negative_cache_404_ttl_secs")]
+	negative_cache_404_ttl_secs: u64,
+	/// 上流410のネガティブキャッシュTTL(秒、既定86400)。0で無効。
+	#[serde(default = "default_negative_cache_410_ttl_secs")]
+	negative_cache_410_ttl_secs: u64,
+	/// 上流404/410ネガティブキャッシュの最大URL数(既定16384)。
+	#[serde(default = "default_negative_cache_max_entries")]
+	negative_cache_max_entries: usize,
 	/// パススルー対象の最大バイトサイズ(既定1MB)。
 	/// webp/png/jpeg/gif かつ badge/static 未指定かつ寸法が目標以下かつこのサイズ以下なら
 	/// デコード・再エンコードせず元バイト列を返す。
@@ -839,10 +3595,33 @@ pub struct ConfigFile {
 	/// 接続段階失敗時のリトライ前待機(ms、既定500)。SYN再送で瞬断窓を跨ぐ効果を狙う。
 	#[serde(default = "default_fetch_retry_delay_ms")]
 	fetch_retry_delay_ms: u64,
+	/// 特定ホストへの要求を平滑化し、429後はRetry-Afterまで送信を止める。
+	#[serde(default)]
+	host_throttle: Option<HostThrottleConfig>,
+	/// 接続できない上流ホストへの要求を一定時間即時失敗させる。省略時は無効。
+	#[serde(default)]
+	connect_breaker: Option<connect_breaker::ConnectBreakerConfig>,
 	/// stale-if-error の保持上限(秒、既定86400=24時間)。
 	/// TTL切れ後もこの期間はstaleとして保持し、フェッチ失敗時に返す。0で無効。
 	#[serde(default = "default_cache_stale_max_secs")]
 	cache_stale_max_secs: u64,
+	/// 上流の元レスポンスを永続ディスクキャッシュに保存する。
+	#[serde(default)]
+	enable_source_cache: bool,
+	#[serde(default = "default_source_cache_path")]
+	source_cache_path: String,
+	/// source cacheのディスク容量上限(既定25GiB)。
+	#[serde(default = "default_source_cache_capacity_bytes")]
+	source_cache_capacity_bytes: u64,
+	/// source cacheの1エントリ本文上限(既定32MiB)。
+	#[serde(default = "default_source_cache_entry_max_bytes")]
+	source_cache_entry_max_bytes: u64,
+	/// source cacheをfreshとして扱う時間(既定12時間)。
+	#[serde(default = "default_source_cache_ttl_secs")]
+	source_cache_ttl_secs: u64,
+	/// fresh期限後に障害救済へ利用できる時間(既定24時間)。
+	#[serde(default = "default_source_cache_stale_secs")]
+	source_cache_stale_secs: u64,
 	/// OTLP/HTTP metrics の送信先。未設定ならメトリクス送信を無効化する。
 	/// シグナルパスを含む完全なURLを指定する。
 	#[serde(default)]
@@ -868,6 +3647,15 @@ fn default_cache_entry_max_bytes() -> u64 {
 }
 fn default_cache_ttl_secs() -> u64 {
 	3600
+}
+fn default_negative_cache_404_ttl_secs() -> u64 {
+	3600
+}
+fn default_negative_cache_410_ttl_secs() -> u64 {
+	86400
+}
+fn default_negative_cache_max_entries() -> usize {
+	16384
 }
 fn default_passthrough_max_bytes() -> u64 {
 	1024 * 1024
@@ -905,13 +3693,28 @@ fn default_fetch_retry_delay_ms() -> u64 {
 fn default_cache_stale_max_secs() -> u64 {
 	86400
 }
+fn default_source_cache_path() -> String {
+	"/var/cache/media-proxy/source".to_owned()
+}
+fn default_source_cache_capacity_bytes() -> u64 {
+	25 * 1024 * 1024 * 1024
+}
+fn default_source_cache_entry_max_bytes() -> u64 {
+	32 * 1024 * 1024
+}
+fn default_source_cache_ttl_secs() -> u64 {
+	12 * 60 * 60
+}
+fn default_source_cache_stale_secs() -> u64 {
+	24 * 60 * 60
+}
 fn default_otlp_export_interval_ms() -> u64 {
 	5000
 }
 fn default_otlp_service_name() -> String {
 	env!("CARGO_PKG_NAME").to_owned()
 }
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct RequestParams {
 	url: String,
 	//#[serde(rename = "static")]
@@ -1056,6 +3859,9 @@ fn main() {
 			cache_max_bytes:default_cache_max_bytes(),
 			cache_entry_max_bytes:default_cache_entry_max_bytes(),
 			cache_ttl_secs:default_cache_ttl_secs(),
+			negative_cache_404_ttl_secs:default_negative_cache_404_ttl_secs(),
+			negative_cache_410_ttl_secs:default_negative_cache_410_ttl_secs(),
+			negative_cache_max_entries:default_negative_cache_max_entries(),
 			passthrough_max_bytes:default_passthrough_max_bytes(),
 			dns_negative_ttl_secs:default_dns_negative_ttl_secs(),
 			dns_timeout_ms:default_dns_timeout_ms(),
@@ -1067,7 +3873,15 @@ fn main() {
 			inflight_buffer_budget_bytes:default_inflight_buffer_budget(),
 			connect_timeout_ms:default_connect_timeout_ms(),
 			fetch_retry_delay_ms:default_fetch_retry_delay_ms(),
+			host_throttle:None,
+			connect_breaker:None,
 			cache_stale_max_secs:default_cache_stale_max_secs(),
+			enable_source_cache:false,
+			source_cache_path:default_source_cache_path(),
+			source_cache_capacity_bytes:default_source_cache_capacity_bytes(),
+			source_cache_entry_max_bytes:default_source_cache_entry_max_bytes(),
+			source_cache_ttl_secs:default_source_cache_ttl_secs(),
+			source_cache_stale_secs:default_source_cache_stale_secs(),
             otlp_metrics_endpoint:None,
             otlp_export_interval_ms:default_otlp_export_interval_ms(),
             otlp_service_name:default_otlp_service_name(),
@@ -1213,7 +4027,70 @@ fn main() {
 		ttl: Duration::from_secs(config.cache_ttl_secs),
 		stale_max: Duration::from_secs(config.cache_stale_max_secs),
 	}));
+	let negative_cache = Arc::new(cache::NegativeCache::new(cache::NegativeCacheConfig {
+		enabled: config.enable_cache,
+		max_entries: config.negative_cache_max_entries,
+		not_found_ttl: Duration::from_secs(config.negative_cache_404_ttl_secs),
+		gone_ttl: Duration::from_secs(config.negative_cache_410_ttl_secs),
+	}));
+	let source_cache = if config.enable_source_cache {
+		let capacity_bytes =
+			usize::try_from(config.source_cache_capacity_bytes).unwrap_or_else(|_| {
+				tracing::error!(
+					capacity_bytes = config.source_cache_capacity_bytes,
+					"source cache容量をこのarchitectureで表現できません"
+				);
+				std::process::exit(1);
+			});
+		let max_entry_bytes =
+			usize::try_from(config.source_cache_entry_max_bytes).unwrap_or_else(|_| {
+				tracing::error!(
+					max_entry_bytes = config.source_cache_entry_max_bytes,
+					"source cacheのentry上限をこのarchitectureで表現できません"
+				);
+				std::process::exit(1);
+			});
+		match rt.block_on(source_cache::SourceCache::open(
+			&config.source_cache_path,
+			capacity_bytes,
+			max_entry_bytes,
+			Duration::from_secs(config.source_cache_ttl_secs),
+			Duration::from_secs(config.source_cache_stale_secs),
+		)) {
+			Ok(cache) => Some(Arc::new(cache)),
+			Err(error) => {
+				tracing::error!(path = %config.source_cache_path, %error, "source cacheの初期化に失敗");
+				std::process::exit(1);
+			}
+		}
+	} else {
+		None
+	};
 	let global_stats = Arc::new(GlobalStats::with_otlp(meter_provider.as_ref()));
+	let host_throttle = match config
+		.host_throttle
+		.as_ref()
+		.map(HostThrottle::new)
+		.transpose()
+	{
+		Ok(throttle) => throttle.map(Arc::new),
+		Err(error) => {
+			tracing::error!(%error, "設定エラー(host_throttle)");
+			std::process::exit(1);
+		}
+	};
+	let connect_breaker = match config
+		.connect_breaker
+		.as_ref()
+		.map(connect_breaker::ConnectBreaker::new)
+		.transpose()
+	{
+		Ok(breaker) => breaker.map(Arc::new),
+		Err(error) => {
+			tracing::error!(%error, "設定エラー(connect_breaker)");
+			std::process::exit(1);
+		}
+	};
 	let arg_tup = (
 		client,
 		config,
@@ -1226,8 +4103,70 @@ fn main() {
 		download_semaphore,
 		buffer_budget,
 		global_stats,
+		host_throttle,
+		negative_cache,
+		source_cache,
+		connect_breaker,
 	);
+	let source_cache_for_shutdown = arg_tup.13.clone();
+	let host_throttle_for_shutdown = arg_tup.11.clone();
 	rt.block_on(async {
+		if let Some(throttle) = arg_tup.11.clone() {
+			if let Some(interval_duration) = throttle.observation_interval() {
+				tokio::spawn(async move {
+					let mut interval = tokio::time::interval(interval_duration);
+					interval.tick().await;
+					loop {
+						interval.tick().await;
+						for observation in throttle.take_observations().await {
+							tracing::info!(
+								host = observation.host,
+								window_ms = interval_duration.as_millis() as u64,
+								sends = observation.sends,
+								responses_2xx = observation.responses_2xx,
+								responses_429 = observation.responses_429,
+								responses_other = observation.responses_other,
+								throttled = observation.throttled,
+								rejected = observation.rejected,
+								wait_ms = observation.wait_ms,
+								queue_depth = observation.queue_depth as u64,
+								queue_peak = observation.queue_peak as u64,
+								rate_per_second = observation.rate_per_second,
+								tokens = observation.tokens,
+								cooldown_remaining_ms = observation.cooldown_remaining_ms,
+								recovering = observation.recovering,
+								proactive_shadow = observation.shadow_enabled,
+								shadow_passed = observation.shadow_passed,
+								shadow_passed_2xx = observation.shadow_passed_2xx,
+								shadow_passed_responses = observation.shadow_passed_responses,
+								shadow_waited_responses = observation.shadow_waited_responses,
+								shadow_rejected_responses = observation.shadow_rejected_responses,
+								shadow_passed_429 = observation.shadow_passed_429,
+								shadow_waited_429 = observation.shadow_waited_429,
+								shadow_rejected_429 = observation.shadow_rejected_429,
+								shadow_waited = observation.shadow_waited,
+								shadow_waited_2xx = observation.shadow_waited_2xx,
+								shadow_rejected = observation.shadow_rejected,
+								shadow_rejected_2xx = observation.shadow_rejected_2xx,
+								shadow_wait_ms = observation.shadow_wait_ms,
+								shadow_queue_peak = observation.shadow_queue_peak as u64,
+								shadow_rate_per_second = observation.shadow_rate_per_second,
+								shadow_tokens = observation.shadow_tokens,
+								stale_instead_of_wait = observation.stale_instead_of_wait,
+								stale_instead_of_reject = observation.stale_instead_of_reject,
+								stale_instead_of_cooldown = observation.stale_instead_of_cooldown,
+								drain_waited = observation.drain_waited,
+								drain_fail_open = observation.drain_fail_open,
+								fail_open_sends = observation.fail_open_sends,
+								fail_open_2xx = observation.fail_open_2xx,
+								fail_open_429 = observation.fail_open_429,
+								"host_throttle_window"
+							);
+						}
+					}
+				});
+			}
+		}
 		if let Some(metrics) = arg_tup.10.otlp.clone() {
 			let response_cache = arg_tup.7.clone();
 			let dns_cache = arg_tup.6.clone();
@@ -1238,10 +4177,11 @@ fn main() {
 			let cpu_limit = max_concurrent_encode;
 			let buffer_limit = arg_tup.1.inflight_buffer_budget_bytes as usize;
 			let cache_capacity_bytes = arg_tup.1.cache_max_bytes;
+			let source_cache = arg_tup.13.clone();
 			let interval_ms = arg_tup.1.otlp_export_interval_ms;
 			tokio::spawn(async move {
 				let mut previous_evictions = (0, 0);
-				let mut previous_dns_retries = (0, 0);
+				let mut previous_source_cache_stats = source_cache::SourceCacheStats::default();
 				let mut interval = tokio::time::interval(Duration::from_millis(interval_ms));
 				loop {
 					interval.tick().await;
@@ -1256,9 +4196,10 @@ fn main() {
 						&buffer_budget,
 						buffer_limit,
 						cache_capacity_bytes,
+						source_cache.as_deref(),
 						process_started,
 						&mut previous_evictions,
-						&mut previous_dns_retries,
+						&mut previous_source_cache_stats,
 					);
 				}
 			});
@@ -1270,6 +4211,8 @@ fn main() {
 			let dl_sem = arg_tup.8.clone();
 			let buf_sem = arg_tup.9.clone();
 			let resp_cache = arg_tup.7.clone();
+			let negative_cache = arg_tup.12.clone();
+			let connect_breaker = arg_tup.14.clone();
 			let dns = arg_tup.6.clone();
 			let max_encode = max_concurrent_encode;
 			let max_dl = arg_tup.1.max_concurrent_downloads;
@@ -1280,10 +4223,44 @@ fn main() {
 				loop {
 					interval.tick().await;
 					let (reqs, errs, hits, misses) = stats.swap_reset();
-					let (fc, ft, fd, fr, fb, fo) = stats.swap_reset_ferr();
+					let cache_evicted_reaccesses =
+						stats.cache_evicted_reaccesses.swap(0, Ordering::Relaxed);
+					let (fc, ft, fd, fr, fb, fth, fo, fbr) = stats.swap_reset_ferr();
 					let (retry_att, retry_sav) = stats.swap_reset_retry();
+					let upstream_429_rescue_attempts = stats
+						.upstream_429_rescue_attempts
+						.swap(0, Ordering::Relaxed);
+					let upstream_429_retry_saved =
+						stats.upstream_429_retry_saved.swap(0, Ordering::Relaxed);
+					let upstream_429_stale_saved =
+						stats.upstream_429_stale_saved.swap(0, Ordering::Relaxed);
+					let upstream_429_unrescued =
+						stats.upstream_429_unrescued.swap(0, Ordering::Relaxed);
+					let throttle_deadline_fallback_attempts = stats
+						.throttle_deadline_fallback_attempts
+						.swap(0, Ordering::Relaxed);
+					let throttle_deadline_fallback_acquired = stats
+						.throttle_deadline_fallback_acquired
+						.swap(0, Ordering::Relaxed);
+					let throttle_initial_wait_timeouts = stats
+						.throttle_initial_wait_timeouts
+						.swap(0, Ordering::Relaxed);
+					let throttle_429_retry_wait_timeouts = stats
+						.throttle_429_retry_wait_timeouts
+						.swap(0, Ordering::Relaxed);
+					let throttle_connect_retry_wait_timeouts = stats
+						.throttle_connect_retry_wait_timeouts
+						.swap(0, Ordering::Relaxed);
+					let throttle_wait_fail_open =
+						stats.throttle_wait_fail_open.swap(0, Ordering::Relaxed);
 					let (http1, http2) = stats.swap_reset_http();
 					let stale_served = stats.cache_stale_served.swap(0, Ordering::Relaxed);
+					let throttle_passed = stats.throttle_passed.swap(0, Ordering::Relaxed);
+					let throttle_waited = stats.throttle_waited.swap(0, Ordering::Relaxed);
+					let throttle_rejected = stats.throttle_rejected.swap(0, Ordering::Relaxed);
+					let throttle_wait_ms = stats.throttle_wait_ms.swap(0, Ordering::Relaxed);
+					let throttle_wait_max_ms =
+						stats.throttle_wait_max_ms.swap(0, Ordering::Relaxed);
 					let upstream_2xx = stats.upstream_2xx.swap(0, Ordering::Relaxed);
 					let upstream_3xx = stats.upstream_3xx.swap(0, Ordering::Relaxed);
 					let upstream_404 = stats.upstream_404.swap(0, Ordering::Relaxed);
@@ -1331,6 +4308,7 @@ fn main() {
 					let cpu_active = max_encode - encode_sem.available_permits();
 					let buf_used = max_buf - buf_sem.available_permits();
 					let (cache_entries, cache_bytes) = resp_cache.stats();
+					let negative_cache_entries = negative_cache.len();
 					let (cache_capacity_evictions, cache_expired_evictions) =
 						resp_cache.swap_reset_evictions();
 					let dns_entries = dns.len();
@@ -1340,6 +4318,7 @@ fn main() {
 						errors = errs,
 						cache_hits = hits,
 						cache_misses = misses,
+						cache_evicted_reaccesses,
 						dl_active = dl_active as u64,
 						dl_max = max_dl as u64,
 						cpu_active = cpu_active as u64,
@@ -1350,6 +4329,7 @@ fn main() {
 						cache_bytes = cache_bytes as u64,
 						cache_capacity_evictions,
 						cache_expired_evictions,
+						negative_cache_entries = negative_cache_entries as u64,
 						dns_entries = dns_entries as u64,
 						dns_retry_attempts,
 						dns_retry_saved,
@@ -1358,9 +4338,29 @@ fn main() {
 						ferr_dns = fd,
 						ferr_reset = fr,
 						ferr_body = fb,
+						ferr_throttle = fth,
 						ferr_other = fo,
+						ferr_breaker = fbr,
+						connect_breaker_open_hosts = connect_breaker
+							.as_ref()
+							.map_or(0, |breaker| breaker.open_hosts() as u64),
+						throttle_passed,
+						throttle_waited,
+						throttle_rejected,
+						throttle_wait_ms,
+						throttle_wait_max_ms,
 						retry_attempts = retry_att,
 						retry_saved = retry_sav,
+						upstream_429_rescue_attempts,
+						upstream_429_retry_saved,
+						upstream_429_stale_saved,
+						upstream_429_unrescued,
+						throttle_deadline_fallback_attempts,
+						throttle_deadline_fallback_acquired,
+						throttle_initial_wait_timeouts,
+						throttle_429_retry_wait_timeouts,
+						throttle_connect_retry_wait_timeouts,
+						throttle_wait_fail_open,
 						http1_responses = http1,
 						http2_responses = http2,
 						cache_stale_served = stale_served,
@@ -1458,6 +4458,14 @@ fn main() {
 			}
 		}
 	});
+	if let Some(throttle) = &host_throttle_for_shutdown {
+		rt.block_on(throttle.take_observations());
+	}
+	if let Some(source_cache) = &source_cache_for_shutdown {
+		if let Err(error) = rt.block_on(source_cache.close()) {
+			tracing::warn!(%error, "source cacheのcloseに失敗");
+		}
+	}
 	if let Some(provider) = meter_provider {
 		if let Err(error) = provider.shutdown_with_timeout(Duration::from_secs(3)) {
 			tracing::warn!(%error, "OTLP metrics exporter shutdown failed");
@@ -1799,8 +4807,6 @@ pub struct DnsCache {
 	lookup_semaphore: Arc<Semaphore>,
 	retry_attempts: AtomicU64,
 	retry_saved: AtomicU64,
-	retry_attempts_total: AtomicU64,
-	retry_saved_total: AtomicU64,
 }
 
 struct DnsFlightGuard<'a> {
@@ -1852,8 +4858,6 @@ impl DnsCache {
 			lookup_semaphore: Arc::new(Semaphore::new(128)),
 			retry_attempts: AtomicU64::new(0),
 			retry_saved: AtomicU64::new(0),
-			retry_attempts_total: AtomicU64::new(0),
-			retry_saved_total: AtomicU64::new(0),
 		}
 	}
 	/// エントリのTTLを返す。タイムアウト由来の失敗は短いTTL(2秒)、確定的失敗はnegative_ttl。
@@ -1882,12 +4886,6 @@ impl DnsCache {
 		(
 			self.retry_attempts.swap(0, Ordering::Relaxed),
 			self.retry_saved.swap(0, Ordering::Relaxed),
-		)
-	}
-	pub(crate) fn cumulative_retries(&self) -> (u64, u64) {
-		(
-			self.retry_attempts_total.load(Ordering::Relaxed),
-			self.retry_saved_total.load(Ordering::Relaxed),
 		)
 	}
 
@@ -1951,11 +4949,9 @@ impl DnsCache {
 			Err(e) if e.contains("timeout") => {
 				// タイムアウト→1回リトライ
 				self.retry_attempts.fetch_add(1, Ordering::Relaxed);
-				self.retry_attempts_total.fetch_add(1, Ordering::Relaxed);
 				let retry = self.do_lookup(host, port).await;
 				if retry.is_ok() {
 					self.retry_saved.fetch_add(1, Ordering::Relaxed);
-					self.retry_saved_total.fetch_add(1, Ordering::Relaxed);
 				}
 				retry
 			}
@@ -2129,13 +5125,13 @@ async fn check_url(
 	url: impl AsRef<str>,
 ) -> Result<(DnsHitStatus, u16, u16), CheckUrlError> {
 	let u = reqwest::Url::from_str(url.as_ref()).map_err(|error| {
-		tracing::warn!(url = ?url.as_ref(), %error, "URL validation failed");
+		tracing::debug!(url = ?url.as_ref(), %error, "URL validation failed");
 		CheckUrlError::InvalidUrl(error.to_string())
 	})?;
 	match u.scheme().to_lowercase().as_str() {
 		"http" | "https" => {}
 		scheme => {
-			tracing::warn!(url = ?url.as_ref(), scheme, "unsupported URL scheme");
+			tracing::debug!(url = ?url.as_ref(), scheme, "unsupported URL scheme");
 			return Err(CheckUrlError::UnsupportedScheme(scheme.to_owned()));
 		}
 	}
@@ -2315,6 +5311,45 @@ impl ReqSummary {
 }
 /// reqwest::Error を分類し、`"category:detail"` 形式の文字列を返す。
 /// カテゴリ: connect / timeout / dns / reset / body / other
+fn record_connect_success(
+	breaker: &Option<Arc<connect_breaker::ConnectBreaker>>,
+	host: &Option<String>,
+	stats: &GlobalStats,
+) {
+	let (Some(breaker), Some(host)) = (breaker, host) else {
+		return;
+	};
+	if let Some(closed) = breaker.record_success(host) {
+		tracing::warn!(
+			host,
+			blocked_secs = closed.blocked_for.as_secs(),
+			open_count = closed.open_count,
+			"connect breaker closed"
+		);
+		stats.observe_connect_breaker("closed");
+	}
+}
+
+/// Records a connection-phase failure and returns whether the breaker is now open.
+fn record_connect_failure(
+	breaker: &Option<Arc<connect_breaker::ConnectBreaker>>,
+	host: &Option<String>,
+	stats: &GlobalStats,
+) -> bool {
+	let (Some(breaker), Some(host)) = (breaker, host) else {
+		return false;
+	};
+	match breaker.record_failure(host) {
+		connect_breaker::FailureOutcome::Counted => false,
+		connect_breaker::FailureOutcome::AlreadyOpen => true,
+		connect_breaker::FailureOutcome::Opened(period) => {
+			tracing::warn!(host, open_secs = period.as_secs(), "connect breaker opened");
+			stats.observe_connect_breaker("opened");
+			true
+		}
+	}
+}
+
 fn classify_reqwest_error(e: &reqwest::Error) -> String {
 	// io::Error を source チェーンから探す
 	let io_kind = {
@@ -2394,6 +5429,9 @@ fn emit_summary(
 			stats.cache_hits.fetch_add(1, Ordering::Relaxed);
 		}
 		Some(CacheResult::Miss) => {
+			stats.cache_misses.fetch_add(1, Ordering::Relaxed);
+		}
+		Some(CacheResult::Evicted) => {
 			stats.cache_misses.fetch_add(1, Ordering::Relaxed);
 		}
 		Some(CacheResult::Stale) => {
@@ -2479,6 +5517,22 @@ fn emit_summary(
 		);
 	}
 }
+enum StaleRescue {
+	Transformed(cache::CacheEntry),
+	Source(source_cache::SourceEntry),
+}
+
+fn select_stale_rescue(
+	response_cache: &ResponseCache,
+	cache_key: &CacheKey,
+	stale_source: &mut Option<source_cache::SourceEntry>,
+) -> Option<StaleRescue> {
+	response_cache
+		.get_stale(cache_key)
+		.map(StaleRescue::Transformed)
+		.or_else(|| stale_source.take().map(StaleRescue::Source))
+}
+
 /// staleキャッシュエントリからレスポンスを構築する。
 fn build_stale_response(
 	cached: &cache::CacheEntry,
@@ -2523,6 +5577,48 @@ fn build_stale_response(
 		}
 	}
 	(axum::http::StatusCode::OK, headers, cached.body.clone()).into_response()
+}
+
+fn build_negative_response(
+	status: u16,
+	params: &RequestParams,
+	config: &ConfigFile,
+	dummy_img: &Arc<Vec<u8>>,
+) -> axum::response::Response {
+	let mut headers = HeaderMap::new();
+	if let Ok(value) = params.url.parse() {
+		headers.append("X-Remote-Url", value);
+	}
+	headers.append("X-Proxy-Error", format!("status:{status}").parse().unwrap());
+	headers.append("Cache-Control", "no-store".parse().unwrap());
+	headers.append("X-Content-Type-Options", "nosniff".parse().unwrap());
+	headers.append(
+		"Vary",
+		if config.encode_avif {
+			"Accept,Range".parse().unwrap()
+		} else {
+			"Range".parse().unwrap()
+		},
+	);
+	for line in &config.append_headers {
+		if let Some(idx) = line.find(':') {
+			if idx + 1 < line.len() {
+				if let Ok(name) = axum::http::HeaderName::from_str(&line[..idx]) {
+					if let Ok(value) = line[idx + 1..].parse() {
+						headers.append(name, value);
+					}
+				}
+			}
+		}
+	}
+	if params.fallback.is_some() {
+		headers.append("Content-Type", "image/png".parse().unwrap());
+		(axum::http::StatusCode::OK, headers, (**dummy_img).clone()).into_response()
+	} else {
+		let status =
+			axum::http::StatusCode::from_u16(status).unwrap_or(axum::http::StatusCode::BAD_GATEWAY);
+		(status, headers).into_response()
+	}
 }
 struct ActiveRequestGuard {
 	metrics: Arc<OtlpMetrics>,
@@ -2585,9 +5681,14 @@ async fn get_file_inner(
 		download_semaphore,
 		buffer_budget,
 		global_stats,
+		host_throttle,
+		negative_cache,
+		source_cache,
+		connect_breaker,
 	): AppState,
 	axum::extract::Query(q): axum::extract::Query<RequestParams>,
 ) -> Result<(axum::http::StatusCode, HeaderMap, axum::body::Body), axum::response::Response> {
+	let request_started = Instant::now();
 	let timings = Arc::new(Mutex::new(PhaseTimings::default()));
 
 	// Range リクエストはキャッシュ対象外
@@ -2759,6 +5860,7 @@ async fn get_file_inner(
 		None
 	};
 
+	let was_capacity_evicted = !has_range && response_cache.was_capacity_evicted(&cache_key);
 	if let Ok(mut t) = timings.lock() {
 		if t.cache_result.is_none() {
 			t.cache_result = Some(if has_range {
@@ -2781,6 +5883,50 @@ async fn get_file_inner(
 			"Range".parse().unwrap()
 		},
 	);
+	let source_transform_context = SourceTransformContext {
+		is_accept_avif,
+		headers: headers.clone(),
+		parms: q.clone(),
+		config: config.clone(),
+		dummy_img: dummy_img.clone(),
+		fontdb: fontdb.clone(),
+		encode_semaphore: encode_semaphore.clone(),
+		buffer_budget: buffer_budget.clone(),
+		timings: timings.clone(),
+		response_cache: response_cache.clone(),
+		cache_key: cache_key.clone(),
+		is_static_path: summary.is_static_path,
+		global_stats: global_stats.clone(),
+	};
+	let mut stale_source = None;
+	if !has_range {
+		if let Some(cache) = &source_cache {
+			match cache.get(&q.url).await {
+				Ok(Some(source_cache::SourceLookup::Fresh(entry))) => {
+					global_stats.record_source_cache_request("fresh");
+					return transform_source_entry(
+						&source_transform_context,
+						entry,
+						&response_cache,
+						&cache_key,
+						&mut flight_guard,
+						&summary,
+						None,
+					)
+					.await;
+				}
+				Ok(Some(source_cache::SourceLookup::Stale(entry))) => {
+					global_stats.record_source_cache_request("stale");
+					stale_source = Some(entry);
+				}
+				Ok(None) => global_stats.record_source_cache_request("miss"),
+				Err(error) => {
+					global_stats.record_source_cache_request("error");
+					tracing::warn!(url = %q.url, %error, "source cacheの読込みに失敗");
+				}
+			}
+		}
+	}
 	let check_start = Instant::now();
 	match check_url(&network_policy, &dns_cache, &q.url).await {
 		Ok((hit, v4_count, v6_count)) => {
@@ -2814,6 +5960,18 @@ async fn get_file_inner(
 					}
 					return Err(resp);
 				}
+				if let Some(entry) = stale_source.take() {
+					return transform_source_entry(
+						&source_transform_context,
+						entry,
+						&response_cache,
+						&cache_key,
+						&mut flight_guard,
+						&summary,
+						Some("dns"),
+					)
+					.await;
+				}
 			}
 			let is_fallback = q.fallback.is_some();
 			if let Ok(t) = timings.lock() {
@@ -2838,6 +5996,33 @@ async fn get_file_inner(
 			return Err((axum::http::StatusCode::BAD_REQUEST, headers).into_response());
 		}
 	};
+	let negative_key = reqwest::Url::parse(&q.url)
+		.map(|url| url.to_string())
+		.unwrap_or_else(|_| q.url.clone());
+	if !has_range {
+		if let Some(entry) = negative_cache.get(&negative_key) {
+			if let Ok(mut t) = timings.lock() {
+				t.cache_result = Some(CacheResult::Negative);
+			}
+			let response = build_negative_response(entry.status, &q, &config, &dummy_img);
+			if let Ok(t) = timings.lock() {
+				emit_summary(
+					&config,
+					&summary,
+					&t,
+					response.status().as_u16(),
+					true,
+					Some(if entry.status == 404 {
+						"status:404"
+					} else {
+						"status:410"
+					}),
+					&global_stats,
+				);
+			}
+			return Err(response);
+		}
+	}
 
 	// --- ダウンロードpermit取得(取得順序: DL permit → バイト予算 → CPU permit) ---
 	let wait_start = Instant::now();
@@ -2894,7 +6079,288 @@ async fn get_file_inner(
 	let mut redirects = 0;
 	let mut forward_range = has_range;
 	let mut partial_image_response = None;
+	let mut throttle_wait_total = Duration::ZERO;
+	let mut upstream_429_retries = 0_u8;
+	let mut upstream_429_rescue = Upstream429RescueGuard::new(global_stats.clone());
+	let mut upstream_429_retry_succeeded = false;
+	// The current send goes out without a send slot because its wait budget ran out.
+	let mut fail_open_send;
+	// This request has already been sent once that way.
+	let mut failed_open = false;
 	let resp = loop {
+		fail_open_send = false;
+		let breaker_host = connect_breaker
+			.as_ref()
+			.and(current_url.host_str())
+			.map(str::to_ascii_lowercase);
+		if let (Some(breaker), Some(host)) = (&connect_breaker, &breaker_host) {
+			match breaker.check(host) {
+				connect_breaker::BreakerDecision::Allow => {}
+				connect_breaker::BreakerDecision::Probe => {
+					global_stats.observe_connect_breaker("probe");
+				}
+				connect_breaker::BreakerDecision::Open(retry_after) => {
+					// The host has not accepted connections recently: fail now instead of
+					// waiting for the connect timeout.
+					global_stats.observe_connect_breaker("blocked");
+					if let Ok(mut t) = timings.lock() {
+						t.fetch_err = Some("breaker:open".to_owned());
+					}
+					headers.append("X-Proxy-Error", "UpstreamUnavailable".parse().unwrap());
+					if !has_range {
+						if let Some(stale) = response_cache.get_stale(&cache_key) {
+							let resp = build_stale_response(&stale, &config, &timings);
+							if let Ok(t) = timings.lock() {
+								emit_summary(&config, &summary, &t, 200, true, None, &global_stats);
+							}
+							return Err(resp);
+						}
+						if let Some(entry) = stale_source.take() {
+							return transform_source_entry(
+								&source_transform_context,
+								entry,
+								&response_cache,
+								&cache_key,
+								&mut flight_guard,
+								&summary,
+								Some("network"),
+							)
+							.await;
+						}
+					}
+					let is_fallback = q.fallback.is_some();
+					if let Ok(t) = timings.lock() {
+						emit_summary(
+							&config,
+							&summary,
+							&t,
+							if is_fallback { 200 } else { 400 },
+							true,
+							Some("breaker:open"),
+							&global_stats,
+						);
+					}
+					headers.append("Cache-Control", "no-store".parse().unwrap());
+					headers.append("Retry-After", response_retry_after(retry_after));
+					if is_fallback {
+						headers.append("Content-Type", "image/png".parse().unwrap());
+						return Err((axum::http::StatusCode::OK, headers, (*dummy_img).clone())
+							.into_response());
+					}
+					return Err((axum::http::StatusCode::BAD_REQUEST, headers).into_response());
+				}
+			}
+		}
+		let mut throttle_permit = if let Some(throttle) = &host_throttle {
+			let metric_host = throttle.metric_host(&current_url);
+			let stale_available =
+				!has_range && (stale_source.is_some() || response_cache.has_stale(&cache_key));
+			let mut result = throttle
+				.acquire_preferring_stale(
+					&current_url,
+					throttle_wait_budget(&config, request_started),
+					stale_available,
+				)
+				.await;
+			global_stats.observe_host_throttle(&result, &metric_host);
+			if let Some(permit) = result.as_ref().ok().filter(|permit| permit.prefer_stale) {
+				let shadow_decision = permit.shadow_decision;
+				if let Some(stale) = response_cache.get_stale(&cache_key) {
+					upstream_429_rescue.complete("stale");
+					let resp = build_stale_response(&stale, &config, &timings);
+					if let Ok(t) = timings.lock() {
+						emit_summary(&config, &summary, &t, 200, false, None, &global_stats);
+					}
+					return Err(resp);
+				}
+				if let Some(entry) = stale_source.take() {
+					upstream_429_rescue.complete("stale");
+					return transform_source_entry(
+						&source_transform_context,
+						entry,
+						&response_cache,
+						&cache_key,
+						&mut flight_guard,
+						&summary,
+						None,
+					)
+					.await;
+				}
+				result = throttle
+					.acquire_for_recovery(
+						&current_url,
+						throttle_wait_budget(&config, request_started),
+						shadow_decision,
+					)
+					.await;
+				global_stats.observe_host_throttle(&result, &metric_host);
+			}
+			match result {
+				Ok(permit) => Some(permit),
+				Err(rejection) => {
+					throttle_wait_total += rejection.waited;
+					if let Ok(mut t) = timings.lock() {
+						t.wait += rejection.waited;
+					}
+					if !has_range {
+						if let Some(stale) = response_cache.get_stale(&cache_key) {
+							upstream_429_rescue.complete("stale");
+							let resp = build_stale_response(&stale, &config, &timings);
+							if let Ok(t) = timings.lock() {
+								emit_summary(&config, &summary, &t, 200, true, None, &global_stats);
+							}
+							return Err(resp);
+						}
+						if let Some(entry) = stale_source.take() {
+							upstream_429_rescue.complete("stale");
+							return transform_source_entry(
+								&source_transform_context,
+								entry,
+								&response_cache,
+								&cache_key,
+								&mut flight_guard,
+								&summary,
+								Some("throttle"),
+							)
+							.await;
+						}
+					}
+					let recovery = throttle
+						.acquire_for_recovery(
+							&current_url,
+							throttle_wait_budget(&config, request_started),
+							rejection.shadow_decision,
+						)
+						.await;
+					global_stats.observe_host_throttle(&recovery, &metric_host);
+					match recovery {
+						Ok(permit) => Some(permit),
+						Err(final_rejection) => {
+							throttle_wait_total += final_rejection.waited;
+							if let Ok(mut t) = timings.lock() {
+								t.wait += final_rejection.waited;
+							}
+							if !has_range {
+								if let Some(stale) = response_cache.get_stale(&cache_key) {
+									upstream_429_rescue.complete("stale");
+									let resp = build_stale_response(&stale, &config, &timings);
+									if let Ok(t) = timings.lock() {
+										emit_summary(
+											&config,
+											&summary,
+											&t,
+											200,
+											true,
+											None,
+											&global_stats,
+										);
+									}
+									return Err(resp);
+								}
+								if let Some(entry) = stale_source.take() {
+									return transform_source_entry(
+										&source_transform_context,
+										entry,
+										&response_cache,
+										&cache_key,
+										&mut flight_guard,
+										&summary,
+										Some("throttle"),
+									)
+									.await;
+								}
+							}
+							let fallback_context = if upstream_429_rescue.pending {
+								DeadlineFallbackContext::Upstream429Retry
+							} else {
+								DeadlineFallbackContext::Initial
+							};
+							let fallback = throttle
+								.acquire_for_deadline_fallback(
+									&current_url,
+									throttle_deadline_fallback_budget(&config, request_started),
+									final_rejection.shadow_decision,
+								)
+								.await;
+							let fail_open = record_deadline_fallback(
+								throttle,
+								&current_url,
+								&metric_host,
+								&global_stats,
+								fallback_context,
+								&fallback,
+								failed_open,
+							)
+							.await;
+							global_stats.observe_host_throttle(&fallback, &metric_host);
+							match fallback {
+								Ok(permit) => Some(permit),
+								Err(fallback_rejection) if fail_open => {
+									throttle_wait_total += fallback_rejection.waited;
+									if let Ok(mut t) = timings.lock() {
+										t.wait += fallback_rejection.waited;
+									}
+									fail_open_send = true;
+									failed_open = true;
+									None
+								}
+								Err(fallback_rejection) => {
+									throttle_wait_total += fallback_rejection.waited;
+									let (fetch_error, summary_error) = match fallback_context {
+										DeadlineFallbackContext::Upstream429Retry => (
+											"throttle:429_retry_wait_timeout",
+											"HostThrottle429RetryWaitTimeout",
+										),
+										_ => (
+											"throttle:initial_wait_timeout",
+											"HostThrottleInitialWaitTimeout",
+										),
+									};
+									if let Ok(mut t) = timings.lock() {
+										t.wait += fallback_rejection.waited;
+										t.fetch_err = Some(fetch_error.to_owned());
+									}
+									headers.append(
+										"X-Proxy-Error",
+										"HostThrottleTimeout".parse().unwrap(),
+									);
+									headers.append(
+										"Retry-After",
+										response_retry_after(fallback_rejection.retry_after),
+									);
+									if let Ok(t) = timings.lock() {
+										emit_summary(
+											&config,
+											&summary,
+											&t,
+											503,
+											true,
+											Some(summary_error),
+											&global_stats,
+										);
+									}
+									return Err((
+										axum::http::StatusCode::SERVICE_UNAVAILABLE,
+										headers,
+									)
+										.into_response());
+								}
+							}
+						}
+					}
+				}
+			}
+		} else {
+			None
+		};
+		let throttle_wait = throttle_permit
+			.as_ref()
+			.map(|permit| permit.waited)
+			.unwrap_or_default();
+		throttle_wait_total += throttle_wait;
+		if let Ok(mut t) = timings.lock() {
+			t.wait += throttle_wait;
+		}
 		let build_req = || {
 			let req = client.get(current_url.as_str());
 			let req = req.header("User-Agent", config.user_agent.clone());
@@ -2905,10 +6371,16 @@ async fn get_file_inner(
 				req
 			}
 		};
+		if was_capacity_evicted {
+			if let Ok(mut t) = timings.lock() {
+				t.cache_result = Some(CacheResult::Evicted);
+			}
+		}
 		let resp = match build_req().send().await {
 			Ok(resp) => {
+				record_connect_success(&connect_breaker, &breaker_host, &global_stats);
 				if let Ok(mut t) = timings.lock() {
-					t.ttfb = send_start.elapsed();
+					t.ttfb = send_start.elapsed().saturating_sub(throttle_wait_total);
 				}
 				resp
 			}
@@ -2917,22 +6389,191 @@ async fn get_file_inner(
 				partial_image_response.take().unwrap()
 			}
 			Err(e) => {
+				drop(throttle_permit.take());
 				let first_err = classify_reqwest_error(&e);
 				let is_connect_phase = e.is_connect() || e.is_timeout();
+				// 失敗はリクエスト単位で1回だけ数える(再試行の失敗は数えない)。
+				// 接続できないホストと判定された場合は再試行しない
+				let breaker_open = is_connect_phase
+					&& record_connect_failure(&connect_breaker, &breaker_host, &global_stats);
 				// 接続段階の失敗かつRangeリクエスト以外かつ残り時間がある場合のみ1回リトライ
 				let remaining_ms = config
 					.timeout
 					.saturating_sub(send_start.elapsed().as_millis() as u64);
-				if is_connect_phase && !has_range && remaining_ms > config.fetch_retry_delay_ms {
+				if is_connect_phase
+					&& !breaker_open
+					&& !has_range
+					&& remaining_ms > config.fetch_retry_delay_ms
+				{
 					global_stats.retry_attempts.fetch_add(1, Ordering::Relaxed);
 					if let Some(metrics) = &global_stats.otlp {
 						metrics.fetch_retry_attempts.add(1, &[]);
 					}
 					tokio::time::sleep(Duration::from_millis(config.fetch_retry_delay_ms)).await;
+					if let Some(throttle) = &host_throttle {
+						let metric_host = throttle.metric_host(&current_url);
+						let result = throttle
+							.acquire(&current_url, throttle_wait_budget(&config, request_started))
+							.await;
+						global_stats.observe_host_throttle(&result, &metric_host);
+						throttle_permit = match result {
+							Ok(permit) => Some(permit),
+							Err(rejection) => {
+								throttle_wait_total += rejection.waited;
+								if let Ok(mut t) = timings.lock() {
+									t.wait += rejection.waited;
+								}
+								if let Some(stale) = response_cache.get_stale(&cache_key) {
+									upstream_429_rescue.complete("stale");
+									let resp = build_stale_response(&stale, &config, &timings);
+									if let Ok(t) = timings.lock() {
+										emit_summary(
+											&config,
+											&summary,
+											&t,
+											200,
+											true,
+											None,
+											&global_stats,
+										);
+									}
+									return Err(resp);
+								}
+								if let Some(entry) = stale_source.take() {
+									upstream_429_rescue.complete("stale");
+									return transform_source_entry(
+										&source_transform_context,
+										entry,
+										&response_cache,
+										&cache_key,
+										&mut flight_guard,
+										&summary,
+										Some("throttle"),
+									)
+									.await;
+								}
+								let recovery = throttle
+									.acquire_for_recovery(
+										&current_url,
+										throttle_wait_budget(&config, request_started),
+										rejection.shadow_decision,
+									)
+									.await;
+								global_stats.observe_host_throttle(&recovery, &metric_host);
+								match recovery {
+									Ok(permit) => Some(permit),
+									Err(final_rejection) => {
+										throttle_wait_total += final_rejection.waited;
+										if let Ok(mut t) = timings.lock() {
+											t.wait += final_rejection.waited;
+											t.retried = true;
+										}
+										if let Some(stale) = response_cache.get_stale(&cache_key) {
+											upstream_429_rescue.complete("stale");
+											let resp =
+												build_stale_response(&stale, &config, &timings);
+											if let Ok(t) = timings.lock() {
+												emit_summary(
+													&config,
+													&summary,
+													&t,
+													200,
+													true,
+													None,
+													&global_stats,
+												);
+											}
+											return Err(resp);
+										}
+										let fallback = throttle
+											.acquire_for_deadline_fallback(
+												&current_url,
+												throttle_deadline_fallback_budget(
+													&config,
+													request_started,
+												),
+												final_rejection.shadow_decision,
+											)
+											.await;
+										let fail_open = record_deadline_fallback(
+											throttle,
+											&current_url,
+											&metric_host,
+											&global_stats,
+											DeadlineFallbackContext::ConnectRetry,
+											&fallback,
+											failed_open,
+										)
+										.await;
+										global_stats.observe_host_throttle(&fallback, &metric_host);
+										match fallback {
+											Ok(permit) => Some(permit),
+											Err(fallback_rejection) if fail_open => {
+												throttle_wait_total += fallback_rejection.waited;
+												if let Ok(mut t) = timings.lock() {
+													t.wait += fallback_rejection.waited;
+													t.retried = true;
+												}
+												fail_open_send = true;
+												failed_open = true;
+												None
+											}
+											Err(fallback_rejection) => {
+												throttle_wait_total += fallback_rejection.waited;
+												if let Ok(mut t) = timings.lock() {
+													t.wait += fallback_rejection.waited;
+													t.fetch_err = Some(
+														"throttle:connect_retry_wait_timeout"
+															.to_owned(),
+													);
+													t.retried = true;
+												}
+												headers.append(
+													"X-Proxy-Error",
+													"HostThrottleTimeout".parse().unwrap(),
+												);
+												headers.append(
+													"Retry-After",
+													response_retry_after(
+														fallback_rejection.retry_after,
+													),
+												);
+												if let Ok(t) = timings.lock() {
+													emit_summary(
+														&config,
+														&summary,
+														&t,
+														503,
+														true,
+														Some("HostThrottleConnectRetryWaitTimeout"),
+														&global_stats,
+													);
+												}
+												return Err((
+													axum::http::StatusCode::SERVICE_UNAVAILABLE,
+													headers,
+												)
+													.into_response());
+											}
+										}
+									}
+								}
+							}
+						};
+					}
+					let retry_throttle_wait = throttle_permit
+						.as_ref()
+						.map(|permit| permit.waited)
+						.unwrap_or_default();
+					throttle_wait_total += retry_throttle_wait;
+					if let Ok(mut t) = timings.lock() {
+						t.wait += retry_throttle_wait;
+					}
 					match build_req().send().await {
 						Ok(resp) => {
+							record_connect_success(&connect_breaker, &breaker_host, &global_stats);
 							if let Ok(mut t) = timings.lock() {
-								t.ttfb = send_start.elapsed();
+								t.ttfb = send_start.elapsed().saturating_sub(throttle_wait_total);
 								t.retried = true;
 								t.fetch_retry_succeeded = true;
 							}
@@ -3009,6 +6650,18 @@ async fn get_file_inner(
 							}
 							return Err(resp);
 						}
+						if let Some(entry) = stale_source.take() {
+							return transform_source_entry(
+								&source_transform_context,
+								entry,
+								&response_cache,
+								&cache_key,
+								&mut flight_guard,
+								&summary,
+								Some("network"),
+							)
+							.await;
+						}
 					}
 					if let Ok(t) = timings.lock() {
 						emit_summary(
@@ -3032,6 +6685,89 @@ async fn get_file_inner(
 				}
 			}
 		};
+		if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS && host_throttle.is_none() {
+			log_upstream_429(&current_url, resp.headers());
+		}
+		if let Some(throttle) = &host_throttle {
+			let was_throttled = throttle_permit
+				.as_ref()
+				.is_some_and(|permit| permit.throttled);
+			let shadow_decision = throttle_permit
+				.as_ref()
+				.and_then(|permit| permit.shadow_decision);
+			throttle
+				.observe_response_with_shadow(
+					&current_url,
+					resp.status(),
+					resp.headers(),
+					was_throttled,
+					shadow_decision,
+				)
+				.await;
+			if fail_open_send {
+				throttle
+					.record_fail_open_response(&current_url, resp.status())
+					.await;
+			}
+		}
+		drop(throttle_permit.take());
+		if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
+			&& !forward_range
+			&& upstream_429_retries == 0
+		{
+			upstream_429_rescue.start(host_throttle.as_ref().map_or_else(
+				|| METRIC_HOST_OTHER.to_owned(),
+				|throttle| throttle.metric_host(&current_url),
+			));
+			match select_stale_rescue(&response_cache, &cache_key, &mut stale_source) {
+				Some(StaleRescue::Transformed(stale)) => {
+					upstream_429_rescue.complete("stale");
+					let stale_response = build_stale_response(&stale, &config, &timings);
+					if let Ok(t) = timings.lock() {
+						emit_summary(&config, &summary, &t, 200, true, None, &global_stats);
+					}
+					return Err(stale_response);
+				}
+				Some(StaleRescue::Source(entry)) => {
+					upstream_429_rescue.complete("stale");
+					return transform_source_entry(
+						&source_transform_context,
+						entry,
+						&response_cache,
+						&cache_key,
+						&mut flight_guard,
+						&summary,
+						Some("429"),
+					)
+					.await;
+				}
+				None => {}
+			}
+			upstream_429_retries = 1;
+			global_stats.retry_attempts.fetch_add(1, Ordering::Relaxed);
+			if let Some(metrics) = &global_stats.otlp {
+				metrics.fetch_retry_attempts.add(1, &[]);
+			}
+			if let Ok(mut t) = timings.lock() {
+				t.retried = true;
+			}
+			if host_throttle.is_none() {
+				let retry_after =
+					parse_retry_after(resp.headers()).unwrap_or(HOST_THROTTLE_FALLBACK_COOLDOWN);
+				if retry_after > throttle_wait_budget(&config, request_started) {
+					break resp;
+				}
+				tokio::time::sleep(retry_after).await;
+			}
+			drop(resp);
+			continue;
+		}
+		if upstream_429_retries > 0 && resp.status().is_success() {
+			upstream_429_retry_succeeded = true;
+			if let Ok(mut t) = timings.lock() {
+				t.fetch_retry_succeeded = true;
+			}
+		}
 		let is_image_response = resp
 			.headers()
 			.get(reqwest::header::CONTENT_TYPE)
@@ -3131,6 +6867,27 @@ async fn get_file_inner(
 					"X-Proxy-Error",
 					reqwest::header::HeaderValue::from_static(error.as_header()),
 				);
+				if error.is_resolve_failed() && !has_range {
+					if let Some(stale) = response_cache.get_stale(&cache_key) {
+						let response = build_stale_response(&stale, &config, &timings);
+						if let Ok(t) = timings.lock() {
+							emit_summary(&config, &summary, &t, 200, true, None, &global_stats);
+						}
+						return Err(response);
+					}
+					if let Some(entry) = stale_source.take() {
+						return transform_source_entry(
+							&source_transform_context,
+							entry,
+							&response_cache,
+							&cache_key,
+							&mut flight_guard,
+							&summary,
+							Some("dns"),
+						)
+						.await;
+					}
+				}
 				if let Ok(t) = timings.lock() {
 					emit_summary(
 						&config,
@@ -3200,6 +6957,9 @@ async fn get_file_inner(
 	if let Ok(mut t) = timings.lock() {
 		t.upstream_status = Some(resp.status().as_u16());
 	}
+	if !has_range {
+		negative_cache.put(negative_key, resp.status().as_u16());
+	}
 	add_remote_header("Content-Disposition", &mut headers, remote_headers);
 	add_remote_header("Content-Type", &mut headers, remote_headers);
 	let is_img = if let Some(media) = headers.get("Content-Type") {
@@ -3244,6 +7004,8 @@ async fn get_file_inner(
 		cache_key: cache_key.clone(),
 		is_static_path: summary.is_static_path,
 		global_stats: global_stats.clone(),
+		source_cache: source_cache.clone(),
+		stale_source,
 	}
 	.encode(resp, is_img)
 	.await;
@@ -3287,6 +7049,17 @@ async fn get_file_inner(
 				.and_then(|v| v.to_str().ok()),
 		),
 	};
+	if upstream_429_rescue.pending {
+		let served_stale = timings
+			.lock()
+			.ok()
+			.is_some_and(|timings| matches!(timings.cache_result, Some(CacheResult::Stale)));
+		if served_stale {
+			upstream_429_rescue.complete("stale");
+		} else if upstream_429_retry_succeeded && status < 400 {
+			upstream_429_rescue.complete("retry_success");
+		}
+	}
 	if let Ok(t) = timings.lock() {
 		emit_summary(
 			&config,
@@ -3296,6 +7069,105 @@ async fn get_file_inner(
 			error_detail.is_some(),
 			error_detail,
 			&global_stats,
+		);
+	}
+	result
+}
+#[derive(Clone)]
+struct SourceTransformContext {
+	is_accept_avif: bool,
+	headers: HeaderMap,
+	parms: RequestParams,
+	config: Arc<ConfigFile>,
+	dummy_img: Arc<Vec<u8>>,
+	fontdb: Arc<resvg::usvg::fontdb::Database>,
+	encode_semaphore: Arc<Semaphore>,
+	buffer_budget: Arc<Semaphore>,
+	timings: Arc<Mutex<PhaseTimings>>,
+	response_cache: Arc<ResponseCache>,
+	cache_key: CacheKey,
+	is_static_path: bool,
+	global_stats: Arc<GlobalStats>,
+}
+impl SourceTransformContext {
+	async fn encode(
+		&self,
+		entry: source_cache::SourceEntry,
+	) -> Result<(axum::http::StatusCode, HeaderMap, axum::body::Body), axum::response::Response>
+	{
+		let mut headers = self.headers.clone();
+		headers.insert("Cache-Control", "no-store".parse().unwrap());
+		headers.insert("X-Content-Type-Options", "nosniff".parse().unwrap());
+		for line in &self.config.append_headers {
+			if let Some(idx) = line.find(':') {
+				if idx + 1 < line.len() {
+					if let Ok(key) = axum::http::HeaderName::from_str(&line[..idx]) {
+						if let Ok(value) = line[idx + 1..].parse() {
+							headers.append(key, value);
+						}
+					}
+				}
+			}
+		}
+		RequestContext {
+			is_accept_avif: self.is_accept_avif,
+			headers,
+			parms: self.parms.clone(),
+			src_bytes: Vec::new(),
+			config: self.config.clone(),
+			codec: Err(None),
+			dummy_img: self.dummy_img.clone(),
+			fontdb: self.fontdb.clone(),
+			encode_semaphore: self.encode_semaphore.clone(),
+			buffer_budget: self.buffer_budget.clone(),
+			dl_permit: None,
+			timings: self.timings.clone(),
+			response_cache: self.response_cache.clone(),
+			cache_key: self.cache_key.clone(),
+			is_static_path: self.is_static_path,
+			global_stats: self.global_stats.clone(),
+			source_cache: None,
+			stale_source: None,
+		}
+		.encode_source(entry)
+		.await
+	}
+}
+async fn transform_source_entry(
+	context: &SourceTransformContext,
+	entry: source_cache::SourceEntry,
+	response_cache: &Arc<ResponseCache>,
+	cache_key: &CacheKey,
+	flight_guard: &mut Option<cache::FlightGuard>,
+	summary: &ReqSummary,
+	rescue_reason: Option<&'static str>,
+) -> Result<(axum::http::StatusCode, HeaderMap, axum::body::Body), axum::response::Response> {
+	let result = context.encode(entry).await;
+	if let Some(guard) = flight_guard {
+		let entry = response_cache.get(cache_key);
+		response_cache.complete_flight(guard, entry);
+	}
+	let (status, has_error) = match &result {
+		Ok((status, headers, _)) => (status.as_u16(), headers.contains_key("X-Proxy-Error")),
+		Err(response) => (
+			response.status().as_u16(),
+			response.headers().contains_key("X-Proxy-Error"),
+		),
+	};
+	if let Some(reason) = rescue_reason {
+		context
+			.global_stats
+			.record_source_cache_rescue(reason, status < 400 && !has_error);
+	}
+	if let Ok(timings) = context.timings.lock() {
+		emit_summary(
+			&context.config,
+			summary,
+			&timings,
+			status,
+			rescue_reason.is_some() || has_error,
+			None,
+			&context.global_stats,
 		);
 	}
 	result
@@ -3317,6 +7189,8 @@ struct RequestContext {
 	cache_key: CacheKey,
 	is_static_path: bool,
 	global_stats: Arc<GlobalStats>,
+	source_cache: Option<Arc<source_cache::SourceCache>>,
+	stale_source: Option<source_cache::SourceEntry>,
 }
 impl RequestContext {
 	/// フェーズ計測ガードを生成する(Arcを複製して保持するため self を借用し続けない)。
@@ -3361,6 +7235,36 @@ impl RequestContext {
 		let entry = cache::CacheEntry::new(status, ct, cd, cc, body.to_vec());
 		if self.response_cache.put(self.cache_key.clone(), entry) && self.is_static_path {
 			self.global_stats.record_static_insertion(body.len());
+		}
+	}
+	fn cache_source(&self) {
+		let Some(cache) = &self.source_cache else {
+			return;
+		};
+		if !cache.can_store(self.src_bytes.len()) {
+			self.global_stats.record_source_cache_write(false);
+			return;
+		}
+		let content_type = self
+			.headers
+			.get("Content-Type")
+			.and_then(|value| value.to_str().ok())
+			.map(str::to_owned);
+		let content_disposition = self
+			.headers
+			.get("Content-Disposition")
+			.and_then(|value| value.to_str().ok())
+			.map(str::to_owned);
+		let entry = source_cache::SourceEntry::new(
+			200,
+			content_type,
+			content_disposition,
+			self.src_bytes.clone(),
+		);
+		let accepted = cache.put(self.parms.url.clone(), entry);
+		self.global_stats.record_source_cache_write(accepted);
+		if !accepted {
+			tracing::debug!(url = %self.parms.url, "source cacheへの書込みを見送り");
 		}
 	}
 }
@@ -3414,10 +7318,79 @@ impl RequestContext {
 }
 impl RequestContext {
 	async fn encode(
-		mut self,
+		self,
 		resp: reqwest::Response,
+		is_img: bool,
+	) -> Result<(axum::http::StatusCode, HeaderMap, axum::body::Body), axum::response::Response>
+	{
+		let status = resp.status();
+		let resp = PreDataStream::new(resp).await;
+		self.encode_stream(status, resp, is_img).await
+	}
+
+	async fn encode_source(
+		mut self,
+		entry: source_cache::SourceEntry,
+	) -> Result<(axum::http::StatusCode, HeaderMap, axum::body::Body), axum::response::Response>
+	{
+		self.source_cache = None;
+		self.stale_source = None;
+		drop(self.dl_permit.take());
+		self.headers.remove("Content-Type");
+		self.headers.remove("Content-Disposition");
+		self.headers.remove("Content-Length");
+		self.headers.remove("Content-Range");
+		self.headers.remove("Accept-Ranges");
+		self.headers.remove("X-Proxy-Error");
+		if let Some(content_type) = &entry.content_type {
+			if let Ok(value) = content_type.parse() {
+				self.headers.insert("Content-Type", value);
+			}
+		}
+		if let Some(content_disposition) = &entry.content_disposition {
+			if let Ok(value) = content_disposition.parse() {
+				self.headers.insert("Content-Disposition", value);
+			}
+		}
+		let is_img = entry
+			.content_type
+			.as_deref()
+			.and_then(|value| value.split(';').next())
+			.is_some_and(|media_type| media_type.trim().starts_with("image/"));
+		let status = axum::http::StatusCode::from_u16(entry.status)
+			.unwrap_or(axum::http::StatusCode::BAD_GATEWAY);
+		self.encode_stream(status, PreDataStream::from_bytes(entry.body), is_img)
+			.await
+	}
+
+	async fn encode_source_rescue(
+		self,
+		entry: source_cache::SourceEntry,
+		reason: &'static str,
+	) -> Result<(axum::http::StatusCode, HeaderMap, axum::body::Body), axum::response::Response>
+	{
+		let global_stats = self.global_stats.clone();
+		let result = Box::pin(self.encode_source(entry)).await;
+		let served = match &result {
+			Ok((status, headers, _)) => {
+				status.as_u16() < 400 && !headers.contains_key("X-Proxy-Error")
+			}
+			Err(response) => {
+				response.status().as_u16() < 400
+					&& !response.headers().contains_key("X-Proxy-Error")
+			}
+		};
+		global_stats.record_source_cache_rescue(reason, served);
+		result
+	}
+
+	async fn encode_stream(
+		mut self,
+		status: axum::http::StatusCode,
+		resp: PreDataStream,
 		mut is_img: bool,
-	) -> Result<(axum::http::StatusCode, HeaderMap, axum::body::Body), axum::response::Response> {
+	) -> Result<(axum::http::StatusCode, HeaderMap, axum::body::Body), axum::response::Response>
+	{
 		let mut is_svg = false;
 		let mut content_type = None;
 		if let Some(media) = self.headers.get("Content-Type") {
@@ -3431,11 +7404,22 @@ impl RequestContext {
 				content_type = Some(s);
 			}
 		}
-		let status = resp.status();
 		if !status.is_success() {
+			if status == axum::http::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+				if let Some(stale) = self.response_cache.get_stale(&self.cache_key) {
+					return Err(build_stale_response(&stale, &self.config, &self.timings));
+				}
+				if let Some(entry) = self.stale_source.take() {
+					let reason = if status == axum::http::StatusCode::TOO_MANY_REQUESTS {
+						"429"
+					} else {
+						"5xx"
+					};
+					return Box::pin(self.encode_source_rescue(entry, reason)).await;
+				}
+			}
 			return Err(self.remote_error_response(status));
 		}
-		let resp = PreDataStream::new(resp).await;
 		if let Some(Ok(head)) = resp.head.as_ref() {
 			//utf8にパースできて空白文字を削除した後の先頭部分が<svgの場合はsvg
 			if std::str::from_utf8(head)
@@ -3534,9 +7518,18 @@ impl RequestContext {
 				t.wait += elapsed;
 				t.buffer_wait += elapsed;
 			}
-			self.load_all(resp).await?;
+			if let Err(error) = self.load_all(resp).await {
+				if let Some(stale) = self.response_cache.get_stale(&self.cache_key) {
+					return Err(build_stale_response(&stale, &self.config, &self.timings));
+				}
+				if let Some(entry) = self.stale_source.take() {
+					return Box::pin(self.encode_source_rescue(entry, "body")).await;
+				}
+				return Err(error);
+			}
+			self.cache_source();
 			drop(self.dl_permit.take()); // ダウンロード完了 → DL permit 解放
-								// CPU permit を取得してエンコード
+										 // CPU permit を取得してエンコード
 			let cpu_sem = self.encode_semaphore.clone();
 			let wait_start = Instant::now();
 			let _cpu_permit = match tokio::time::timeout(RESOURCE_WAIT_TIMEOUT, cpu_sem.acquire())
@@ -3646,11 +7639,20 @@ impl RequestContext {
 				t.wait += elapsed;
 				t.buffer_wait += elapsed;
 			}
-			self.load_all(resp).await?;
+			if let Err(error) = self.load_all(resp).await {
+				if let Some(stale) = self.response_cache.get_stale(&self.cache_key) {
+					return Err(build_stale_response(&stale, &self.config, &self.timings));
+				}
+				if let Some(entry) = self.stale_source.take() {
+					return Box::pin(self.encode_source_rescue(entry, "body")).await;
+				}
+				return Err(error);
+			}
+			self.cache_source();
 			drop(self.dl_permit.take()); // ダウンロード完了 → DL permit 解放
-								// --- パススルー判定 ---
-								// webp/png/jpeg/gif かつ badge/static 無 かつ寸法が目標以下かつサイズが閾値以下なら
-								// デコード・再エンコードせず元バイト列をそのまま返す。
+										 // --- パススルー判定 ---
+										 // webp/png/jpeg/gif かつ badge/static 無 かつ寸法が目標以下かつサイズが閾値以下なら
+										 // デコード・再エンコードせず元バイト列をそのまま返す。
 			if self.parms.badge.is_none() && self.parms.r#static.is_none() {
 				if let Ok(codec) = &self.codec {
 					let is_passthrough_format = matches!(
@@ -3921,6 +7923,14 @@ impl PreDataStream {
 			last: Box::pin(stream),
 		}
 	}
+	fn from_bytes(value: Vec<u8>) -> Self {
+		let content_length = value.len() as u64;
+		Self {
+			content_length: Some(content_length),
+			head: Some(Ok(value.into())),
+			last: Box::pin(futures::stream::empty()),
+		}
+	}
 }
 impl futures::stream::Stream for PreDataStream {
 	type Item = Result<axum::body::Bytes, reqwest::Error>;
@@ -3934,6 +7944,20 @@ impl futures::stream::Stream for PreDataStream {
 			return std::task::Poll::Ready(Some(d));
 		}
 		r.last.as_mut().poll_next(cx)
+	}
+}
+
+#[cfg(test)]
+mod pre_data_stream_tests {
+	use super::*;
+
+	#[tokio::test]
+	async fn from_bytes_yields_cached_body_once() {
+		let mut stream = PreDataStream::from_bytes(b"cached source".to_vec());
+
+		assert_eq!(stream.content_length, Some(13));
+		assert_eq!(stream.next().await.unwrap().unwrap(), "cached source");
+		assert!(stream.next().await.is_none());
 	}
 }
 
@@ -4032,7 +8056,12 @@ mod metrics_tests {
 		assert_eq!(stats.output_jpeg.load(Ordering::Relaxed), 1);
 		assert_eq!(stats.processed_input_bytes.load(Ordering::Relaxed), 1800);
 		assert_eq!(stats.processed_output_bytes.load(Ordering::Relaxed), 900);
-		for result in [CacheResult::Hit, CacheResult::Miss, CacheResult::Joined] {
+		for result in [
+			CacheResult::Hit,
+			CacheResult::Miss,
+			CacheResult::Joined,
+			CacheResult::Evicted,
+		] {
 			stats.observe_request(
 				&PhaseTimings {
 					cache_result: Some(result),
@@ -4041,10 +8070,11 @@ mod metrics_tests {
 				true,
 			);
 		}
-		assert_eq!(stats.static_requests.load(Ordering::Relaxed), 3);
+		assert_eq!(stats.static_requests.load(Ordering::Relaxed), 4);
 		assert_eq!(stats.static_hits.load(Ordering::Relaxed), 1);
-		assert_eq!(stats.static_misses.load(Ordering::Relaxed), 1);
+		assert_eq!(stats.static_misses.load(Ordering::Relaxed), 2);
 		assert_eq!(stats.static_joined.load(Ordering::Relaxed), 1);
+		assert_eq!(stats.cache_evicted_reaccesses.load(Ordering::Relaxed), 1);
 		stats.record_static_insertion(1234);
 		assert_eq!(stats.static_cache_insertions.load(Ordering::Relaxed), 1);
 		assert_eq!(stats.static_output_bytes.load(Ordering::Relaxed), 1234);
@@ -4134,13 +8164,53 @@ mod metrics_tests {
 				uptime_seconds: 1.0,
 			},
 			(1, 1),
-			(1, 1),
+			(10, 20, 1),
 		);
 		stats
 			.otlp
 			.as_ref()
 			.unwrap()
 			.record_completion(503, true, Duration::from_millis(30));
+		stats.observe_host_throttle(
+			&Ok(HostThrottlePermit {
+				waited: Duration::from_millis(10),
+				throttled: true,
+				shadow_decision: None,
+				prefer_stale: false,
+				_gate: None,
+				_deadline_slot: None,
+			}),
+			"media.example",
+		);
+		stats.observe_host_throttle(
+			&Ok(HostThrottlePermit {
+				waited: Duration::ZERO,
+				throttled: false,
+				shadow_decision: None,
+				prefer_stale: false,
+				_gate: None,
+				_deadline_slot: None,
+			}),
+			"media.example",
+		);
+		let mut rescue = Upstream429RescueGuard::new(stats.clone());
+		rescue.start("media.example".to_owned());
+		rescue.complete("retry_success");
+		stats.observe_connect_breaker("blocked");
+		stats.record_source_cache_request("fresh");
+		stats.record_source_cache_request("miss");
+		stats.record_source_cache_write(true);
+		stats.record_source_cache_write(false);
+		stats.record_source_cache_rescue("dns", true);
+		stats.record_source_cache_rescue("network", false);
+		let deadline_fallback: Result<(), HostThrottleRejection> = Ok(());
+		stats.observe_deadline_fallback(
+			&deadline_fallback,
+			DeadlineFallbackContext::Initial,
+			"media.example",
+		);
+		assert_eq!(stats.throttle_passed.load(Ordering::Relaxed), 1);
+		assert_eq!(stats.throttle_waited.load(Ordering::Relaxed), 1);
 		{
 			let _active = ActiveRequestGuard::new(stats.otlp.as_ref().unwrap().clone());
 		}
@@ -4163,7 +8233,8 @@ mod metrics_tests {
 		for name in [
 			"media_proxy_requests_total",
 			"media_proxy_errors_total",
-			"media_proxy_domain_requests_total",
+			"media_proxy_caller_domain_requests_total",
+			"media_proxy_target_domain_requests_total",
 			"media_proxy_requests_active",
 			"media_proxy_upstream_responses_total",
 			"media_proxy_request_duration",
@@ -4180,6 +8251,12 @@ mod metrics_tests {
 			"media_proxy_cache_capacity_bytes",
 			"media_proxy_cache_capacity_evictions_total",
 			"media_proxy_cache_expired_evictions_total",
+			"media_proxy_source_cache_requests_total",
+			"media_proxy_source_cache_writes_total",
+			"media_proxy_source_cache_rescues_total",
+			"media_proxy_source_cache_disk_read_bytes_total",
+			"media_proxy_source_cache_disk_write_bytes_total",
+			"media_proxy_source_cache_expired_removals_total",
 			"media_proxy_singleflight_active",
 			"media_proxy_static_requests_total",
 			"media_proxy_downloads_active",
@@ -4195,13 +8272,16 @@ mod metrics_tests {
 			"media_proxy_passthrough_total",
 			"media_proxy_processing_errors_total",
 			"media_proxy_fetch_errors_total",
+			"media_proxy_host_throttle_requests_total",
+			"media_proxy_host_throttle_wait_duration",
 			"media_proxy_fetch_retry_attempts_total",
 			"media_proxy_fetch_retry_successes_total",
+			"media_proxy_connect_breaker_events_total",
+			"media_proxy_upstream_429_rescue_outcomes_total",
+			"media_proxy_host_throttle_deadline_fallback_outcomes_total",
 			"media_proxy_dns_cache_requests_total",
 			"media_proxy_dns_cache_entries",
 			"media_proxy_dns_cache_capacity_entries",
-			"media_proxy_dns_retry_attempts_total",
-			"media_proxy_dns_retry_successes_total",
 			"media_proxy_stale_served_total",
 			"media_proxy_animations_total",
 			"media_proxy_animation_frames_total",
@@ -4211,6 +8291,37 @@ mod metrics_tests {
 		] {
 			assert!(names.contains(name), "missing metric: {name}");
 		}
+		let rescue_outcomes = metrics
+			.iter()
+			.find(|metric| metric.name() == "media_proxy_upstream_429_rescue_outcomes_total")
+			.expect("429 rescue outcome counter");
+		let AggregatedMetrics::U64(MetricData::Sum(rescue_outcomes)) = rescue_outcomes.data()
+		else {
+			panic!("429 rescue outcomes should export as a u64 sum");
+		};
+		assert!(rescue_outcomes.data_points().all(|data_point| {
+			data_point.attributes().any(|attribute| {
+				attribute.key.as_str() == "host" && attribute.value.as_str() == "media.example"
+			})
+		}));
+		let request_duration = metrics
+			.iter()
+			.find(|metric| metric.name() == "media_proxy_request_duration")
+			.expect("request duration histogram");
+		let AggregatedMetrics::F64(MetricData::Histogram(request_duration)) =
+			request_duration.data()
+		else {
+			panic!("request duration should export as an f64 histogram");
+		};
+		assert_eq!(
+			request_duration
+				.data_points()
+				.next()
+				.expect("request duration data point")
+				.bounds()
+				.collect::<Vec<_>>(),
+			DURATION_HISTOGRAM_BOUNDARIES
+		);
 		let requests = metrics
 			.iter()
 			.find(|metric| metric.name() == "media_proxy_requests_total")
@@ -4226,6 +8337,126 @@ mod metrics_tests {
 			2
 		);
 		drop(stats);
+		provider.shutdown().expect("provider should shut down");
+	}
+
+	#[test]
+	fn upstream_429_rescue_guard_records_each_terminal_outcome() {
+		let stats = Arc::new(GlobalStats::new());
+		{
+			let mut guard = Upstream429RescueGuard::new(stats.clone());
+			guard.start("media.example".to_owned());
+			guard.complete("retry_success");
+		}
+		{
+			let mut guard = Upstream429RescueGuard::new(stats.clone());
+			guard.start("media.example".to_owned());
+			guard.complete("stale");
+		}
+		{
+			let mut guard = Upstream429RescueGuard::new(stats.clone());
+			guard.start("media.example".to_owned());
+		}
+		assert_eq!(
+			stats.upstream_429_rescue_attempts.load(Ordering::Relaxed),
+			3
+		);
+		assert_eq!(stats.upstream_429_retry_saved.load(Ordering::Relaxed), 1);
+		assert_eq!(stats.upstream_429_stale_saved.load(Ordering::Relaxed), 1);
+		assert_eq!(stats.upstream_429_unrescued.load(Ordering::Relaxed), 1);
+	}
+
+	#[test]
+	fn deadline_fallback_metrics_distinguish_wait_stages() {
+		let stats = GlobalStats::new();
+		let acquired: Result<(), HostThrottleRejection> = Ok(());
+		stats.observe_deadline_fallback(&acquired, DeadlineFallbackContext::Initial, "other");
+		for context in [
+			DeadlineFallbackContext::Initial,
+			DeadlineFallbackContext::Upstream429Retry,
+			DeadlineFallbackContext::ConnectRetry,
+		] {
+			let rejected: Result<(), HostThrottleRejection> = Err(HostThrottleRejection {
+				waited: Duration::ZERO,
+				retry_after: Duration::from_secs(1),
+				shadow_decision: None,
+			});
+			stats.observe_deadline_fallback(&rejected, context, "other");
+		}
+
+		assert_eq!(
+			stats
+				.throttle_deadline_fallback_attempts
+				.load(Ordering::Relaxed),
+			4
+		);
+		assert_eq!(
+			stats
+				.throttle_deadline_fallback_acquired
+				.load(Ordering::Relaxed),
+			1
+		);
+		assert_eq!(
+			stats.throttle_initial_wait_timeouts.load(Ordering::Relaxed),
+			1
+		);
+		assert_eq!(
+			stats
+				.throttle_429_retry_wait_timeouts
+				.load(Ordering::Relaxed),
+			1
+		);
+		assert_eq!(
+			stats
+				.throttle_connect_retry_wait_timeouts
+				.load(Ordering::Relaxed),
+			1
+		);
+	}
+
+	#[test]
+	fn domain_metrics_do_not_multiply_caller_and_target_cardinality() {
+		let exporter = InMemoryMetricExporter::default();
+		let provider = SdkMeterProvider::builder()
+			.with_periodic_exporter(exporter.clone())
+			.build();
+		let metrics = OtlpMetrics::new(&provider);
+
+		for index in 0..2500 {
+			metrics.record_domains(
+				&format!("caller-{}.example", index % 50),
+				&format!("target-{}.example", index / 50),
+				false,
+			);
+		}
+
+		provider.force_flush().expect("metrics should flush");
+		let exports = exporter
+			.get_finished_metrics()
+			.expect("metrics should be exported");
+		let metrics = exports
+			.last()
+			.expect("one metrics export")
+			.scope_metrics()
+			.flat_map(|scope| scope.metrics())
+			.collect::<Vec<_>>();
+		for name in [
+			"media_proxy_caller_domain_requests_total",
+			"media_proxy_target_domain_requests_total",
+		] {
+			let metric = metrics
+				.iter()
+				.find(|metric| metric.name() == name)
+				.expect("domain counter");
+			let AggregatedMetrics::U64(MetricData::Sum(sum)) = metric.data() else {
+				panic!("domain counter should export as a u64 sum");
+			};
+			assert_eq!(sum.data_points().count(), 50);
+			assert!(sum.data_points().all(|data_point| data_point
+				.attributes()
+				.all(|attribute| attribute.key.as_str() != "otel.metric.overflow")));
+		}
+
 		provider.shutdown().expect("provider should shut down");
 	}
 
@@ -4258,6 +8489,7 @@ mod metrics_tests {
 		assert_eq!(fetch_error_category("timeout"), "timeout");
 		assert_eq!(fetch_error_category("reset"), "reset");
 		assert_eq!(fetch_error_category("body"), "body");
+		assert_eq!(fetch_error_category("throttle:wait_timeout"), "throttle");
 		assert_eq!(fetch_error_category("unexpected:detail"), "other");
 	}
 }
@@ -4265,6 +8497,2670 @@ mod metrics_tests {
 #[cfg(test)]
 mod network_policy_tests {
 	use super::*;
+
+	fn proactive_host_config() -> ProactiveHostConfig {
+		ProactiveHostConfig {
+			initial_requests_per_second: 2.0,
+			initial_estimated_limit: None,
+			min_requests_per_second: 0.5,
+			max_requests_per_second: 2.5,
+			burst: 1,
+			decrease_factor: 0.5,
+			increase_step: 0.1,
+			increase_interval_secs: 60,
+			quiet_period_secs: 120,
+			target_reject_ratio: 0.01,
+			burst_recovery_quiet_period_secs: 21_600,
+			rate_recovery_quiet_period_secs: 86_400,
+			recovery_min_samples: 1_000,
+			burst_increase_step: 1,
+			burst_decrease_observation_secs: 1_800,
+			estimated_limit_increase_step: 0.05,
+			rate_probe_observation_secs: 3_600,
+			rate_probe_min_samples: 1_000,
+			wait_429: Wait429Config::default(),
+		}
+	}
+
+	fn throttle_config(host: &str) -> HostThrottleConfig {
+		HostThrottleConfig {
+			requests_per_second: 8.0,
+			burst: 16,
+			max_wait_ms: 15_000,
+			max_hosts: 4096,
+			queue_capacity: 1,
+			observation_hosts: vec![],
+			observation_interval_ms: 10_000,
+			proactive_hosts: HashMap::from([(host.to_owned(), proactive_host_config())]),
+			proactive_state_path: None,
+			recovery_drain_rate_per_second: 0.0,
+			recovery_drain_burst: default_host_throttle_recovery_drain_burst(),
+			fail_open_on_wait_timeout: false,
+		}
+	}
+
+	#[test]
+	fn proactive_shadow_persistence_round_trip() {
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_time()
+			.build()
+			.unwrap();
+		runtime.block_on(async {
+			let directory = std::env::temp_dir().join(format!(
+				"media-proxy-learning-{}-{}",
+				std::process::id(),
+				SystemTime::now()
+					.duration_since(SystemTime::UNIX_EPOCH)
+					.unwrap()
+					.as_nanos()
+			));
+			let path = directory.join("learning.json");
+			let mut config = throttle_config("media.example");
+			config.queue_capacity = 64;
+			config.proactive_state_path = Some(path.clone());
+			let throttle = HostThrottle::new(&config).unwrap();
+			let target = reqwest::Url::parse("https://media.example/image.webp").unwrap();
+			throttle.acquire(&target, Duration::ZERO).await.unwrap();
+			{
+				let mut states = throttle.states.lock().await;
+				let shadow = states
+					.get_mut("media.example")
+					.unwrap()
+					.proactive_shadow
+					.as_mut()
+					.unwrap();
+				let now = Instant::now();
+				shadow.rate_per_second = 0.5;
+				shadow.estimated_limit = 0.75;
+				shadow.learned_burst = 12;
+				shadow.sample_count = 50_000;
+				shadow.rate_probe = Some(RateProbeObservation {
+					started: Some(now - Duration::from_secs(300)),
+					initial_sample_count: 49_500,
+				});
+				shadow.qualified_sample_count = 9_000;
+				shadow.qualified_windows_since_increase = 2;
+				shadow.rate_limit_episodes = 6;
+				shadow.recovery_sample_count = 500;
+				shadow.recovery_rejected = 100;
+				shadow.recovery_constrained_2xx = 90;
+				shadow.burst_samples = VecDeque::from(vec![5; 20]);
+				shadow.stable_since = now - Duration::from_secs(600);
+				shadow.last_burst_blocking_429 = now - Duration::from_secs(3_600);
+				shadow.last_rate_blocking_429 = now - Duration::from_secs(300);
+				shadow.cooldown_until = now + Duration::from_secs(30);
+				shadow.burst_low_target_since = Some(now - Duration::from_secs(300));
+			}
+			throttle.persist_proactive_states().await.unwrap();
+			let saved: ProactiveStateFile =
+				serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+			let expected = &saved.hosts["media.example"];
+			let restored = HostThrottle::new(&config).unwrap();
+			{
+				let states = restored.states.lock().await;
+				let shadow = states["media.example"].proactive_shadow.as_ref().unwrap();
+				assert_eq!(shadow.rate_per_second, 0.5);
+				assert_eq!(shadow.estimated_limit, 0.75);
+				assert_eq!(shadow.learned_burst, 12);
+				assert_eq!(shadow.tokens, 0.0);
+				assert_eq!(shadow.sample_count, 50_000);
+				let probe = shadow.rate_probe.as_ref().unwrap();
+				assert_eq!(probe.initial_sample_count, 49_500);
+				assert_eq!(
+					shadow.last_refill.duration_since(probe.started.unwrap()),
+					expected.rate_probe.as_ref().unwrap().elapsed.unwrap()
+				);
+				assert!(!probe.ready(
+					shadow.last_refill,
+					shadow.sample_count,
+					&config.proactive_hosts["media.example"]
+				));
+				assert_eq!(shadow.qualified_sample_count, 9_000);
+				assert_eq!(shadow.qualified_windows_since_increase, 2);
+				assert_eq!(shadow.rate_limit_episodes, 6);
+				assert_eq!(shadow.recovery_sample_count, 500);
+				assert_eq!(shadow.recovery_rejected, 100);
+				assert_eq!(shadow.recovery_constrained_2xx, 90);
+				assert_eq!(shadow.burst_samples, VecDeque::from(vec![5; 20]));
+				assert_eq!(
+					shadow
+						.last_refill
+						.duration_since(shadow.last_burst_blocking_429),
+					expected.burst_blocking_429_elapsed
+				);
+				assert_eq!(
+					shadow
+						.last_refill
+						.duration_since(shadow.last_rate_blocking_429),
+					expected.rate_blocking_429_elapsed
+				);
+				assert_eq!(
+					shadow.last_refill.duration_since(shadow.stable_since),
+					expected.stable_elapsed
+				);
+				assert_eq!(
+					shadow.cooldown_until.duration_since(shadow.last_refill),
+					expected.cooldown_remaining
+				);
+				assert_eq!(
+					shadow
+						.last_refill
+						.duration_since(shadow.burst_low_target_since.unwrap()),
+					expected.burst_low_target_elapsed.unwrap()
+				);
+			}
+			restored.take_observations().await;
+			let replacement: ProactiveStateFile =
+				serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+			assert_eq!(replacement.hosts["media.example"].learned_burst, 12);
+			assert!(!directory.join("learning.json.tmp").exists());
+			let mut legacy = serde_json::to_value(&replacement).unwrap();
+			legacy["hosts"]["media.example"]
+				.as_object_mut()
+				.unwrap()
+				.remove("rate_probe");
+			legacy["hosts"]["media.example"]
+				.as_object_mut()
+				.unwrap()
+				.remove("burst_low_target_elapsed");
+			std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+			let legacy_restored = HostThrottle::new(&config).unwrap();
+			assert!(legacy_restored.states.lock().await["media.example"]
+				.proactive_shadow
+				.as_ref()
+				.unwrap()
+				.burst_low_target_since
+				.is_none());
+			assert!(legacy_restored.states.lock().await["media.example"]
+				.proactive_shadow
+				.as_ref()
+				.unwrap()
+				.rate_probe
+				.is_none());
+			std::fs::remove_dir_all(directory).unwrap();
+		});
+	}
+
+	#[test]
+	fn proactive_shadow_persistence_rejects_invalid_files_and_hosts() {
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_time()
+			.build()
+			.unwrap();
+		runtime.block_on(async {
+			let directory = std::env::temp_dir().join(format!(
+				"media-proxy-invalid-learning-{}-{}",
+				std::process::id(),
+				SystemTime::now()
+					.duration_since(SystemTime::UNIX_EPOCH)
+					.unwrap()
+					.as_nanos()
+			));
+			std::fs::create_dir_all(&directory).unwrap();
+			let path = directory.join("learning.json");
+			let mut config = throttle_config("media.example");
+			config.proactive_state_path = Some(path.clone());
+			for bytes in [
+				b"broken JSON".as_slice(),
+				br#"{"version":2,"hosts":{}}"#.as_slice(),
+			] {
+				std::fs::write(&path, bytes).unwrap();
+				let throttle = HostThrottle::new(&config).unwrap();
+				assert!(throttle.states.lock().await.is_empty());
+			}
+			std::fs::remove_file(&path).unwrap();
+			let throttle = HostThrottle::new(&config).unwrap();
+			let target = reqwest::Url::parse("https://media.example/image.webp").unwrap();
+			throttle.acquire(&target, Duration::ZERO).await.unwrap();
+			throttle.persist_proactive_states().await.unwrap();
+			let mut saved: ProactiveStateFile =
+				serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+			saved
+				.hosts
+				.get_mut("media.example")
+				.unwrap()
+				.rate_per_second = 0.0;
+			std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+			let restored = HostThrottle::new(&config).unwrap();
+			assert!(restored.states.lock().await.is_empty());
+			saved
+				.hosts
+				.get_mut("media.example")
+				.unwrap()
+				.rate_per_second = 2.0;
+			saved
+				.hosts
+				.get_mut("media.example")
+				.unwrap()
+				.estimated_limit = 8.0;
+			std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+			let mut tighter_config = config.clone();
+			tighter_config
+				.proactive_hosts
+				.get_mut("media.example")
+				.unwrap()
+				.max_requests_per_second = 4.0;
+			let restored = HostThrottle::new(&tighter_config).unwrap();
+			assert!(restored.states.lock().await.is_empty());
+			let saved_host = saved.hosts.remove("media.example").unwrap();
+			saved.hosts.insert("removed.example".to_owned(), saved_host);
+			std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+			let restored = HostThrottle::new(&config).unwrap();
+			assert!(restored.states.lock().await.is_empty());
+			std::fs::remove_dir_all(directory).unwrap();
+		});
+	}
+
+	#[test]
+	fn proactive_shadow_persistence_write_failure_preserves_state() {
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_time()
+			.build()
+			.unwrap();
+		runtime.block_on(async {
+			let directory = std::env::temp_dir().join(format!(
+				"media-proxy-unwritable-learning-{}-{}",
+				std::process::id(),
+				SystemTime::now()
+					.duration_since(SystemTime::UNIX_EPOCH)
+					.unwrap()
+					.as_nanos()
+			));
+			std::fs::create_dir_all(&directory).unwrap();
+			let path = directory.join("learning.json");
+			let mut config = throttle_config("media.example");
+			config.proactive_state_path = Some(path.clone());
+			let throttle = HostThrottle::new(&config).unwrap();
+			let target = reqwest::Url::parse("https://media.example/image.webp").unwrap();
+			throttle.acquire(&target, Duration::ZERO).await.unwrap();
+			throttle.persist_proactive_states().await.unwrap();
+			let previous = std::fs::read(&path).unwrap();
+			std::fs::create_dir(directory.join("learning.json.tmp")).unwrap();
+			assert!(throttle.persist_proactive_states().await.is_err());
+			assert_eq!(std::fs::read(&path).unwrap(), previous);
+			let observations = throttle.take_observations().await;
+			assert_eq!(observations.len(), 1);
+			let states = throttle.states.lock().await;
+			assert_eq!(
+				states["media.example"]
+					.proactive_shadow
+					.as_ref()
+					.unwrap()
+					.rate_per_second,
+				2.0
+			);
+			std::fs::remove_dir_all(directory).unwrap();
+		});
+	}
+
+	#[test]
+	fn proactive_shadow_rate_probe_configuration_defaults_and_validation() {
+		let mut legacy = serde_json::to_value(proactive_host_config()).unwrap();
+		legacy
+			.as_object_mut()
+			.unwrap()
+			.remove("rate_probe_observation_secs");
+		legacy
+			.as_object_mut()
+			.unwrap()
+			.remove("rate_probe_min_samples");
+		let restored: ProactiveHostConfig = serde_json::from_value(legacy).unwrap();
+		assert_eq!(restored.rate_probe_observation_secs, 3_600);
+		assert_eq!(restored.rate_probe_min_samples, 1_000);
+		for (seconds, samples) in [(0, 1_000), (3_600, 0)] {
+			let mut config = throttle_config("media.example");
+			let proactive = config.proactive_hosts.get_mut("media.example").unwrap();
+			proactive.rate_probe_observation_secs = seconds;
+			proactive.rate_probe_min_samples = samples;
+			assert!(HostThrottle::new(&config).is_err());
+		}
+	}
+
+	#[test]
+	fn metric_host_keeps_only_configured_hosts() {
+		let mut config = throttle_config("media.example");
+		config.observation_hosts = vec!["observed.example".to_owned()];
+		let throttle = HostThrottle::new(&config).unwrap();
+		let label = |url: &str| throttle.metric_host(&reqwest::Url::parse(url).unwrap());
+		assert_eq!(label("https://Media.Example/a.webp"), "media.example");
+		assert_eq!(label("https://observed.example/a.webp"), "observed.example");
+		assert_eq!(label("https://unlisted.example/a.webp"), METRIC_HOST_OTHER);
+	}
+
+	#[test]
+	fn proactive_host_config_normalizes_and_validates_exact_hosts() {
+		let throttle = HostThrottle::new(&throttle_config(" Media.Example ")).unwrap();
+		assert!(throttle.proactive_hosts.contains_key("media.example"));
+		assert!(throttle.observation_hosts.contains("media.example"));
+
+		assert!(HostThrottle::new(&throttle_config("https://media.example")).is_err());
+		let mut invalid_rate = throttle_config("media.example");
+		invalid_rate
+			.proactive_hosts
+			.get_mut("media.example")
+			.unwrap()
+			.min_requests_per_second = 3.0;
+		assert!(HostThrottle::new(&invalid_rate).is_err());
+		let mut invalid_path = throttle_config("media.example");
+		invalid_path.proactive_state_path = Some(PathBuf::new());
+		assert!(HostThrottle::new(&invalid_path).is_err());
+	}
+
+	#[test]
+	fn proactive_classifies_only_the_configured_host() {
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_time()
+			.build()
+			.unwrap();
+		runtime.block_on(async {
+			let throttle = HostThrottle::new(&throttle_config("media.example")).unwrap();
+			let target = reqwest::Url::parse("https://media.example/image.webp").unwrap();
+			let subdomain = reqwest::Url::parse("https://sub.media.example/image.webp").unwrap();
+
+			// The first request passes; the second has to wait and really waits.
+			let mut decisions = Vec::new();
+			for _ in 0..2 {
+				let permit = throttle
+					.acquire(&target, Duration::from_secs(2))
+					.await
+					.unwrap();
+				decisions.push((permit.shadow_decision, permit.throttled));
+			}
+			assert_eq!(
+				decisions,
+				vec![
+					(Some(ProactiveShadowDecision::Pass), false),
+					(Some(ProactiveShadowDecision::Wait), true),
+				]
+			);
+			let unaffected = throttle
+				.acquire(&subdomain, Duration::from_secs(2))
+				.await
+				.unwrap();
+			assert!(!unaffected.throttled);
+
+			let observations = throttle.take_observations().await;
+			assert_eq!(observations.len(), 1);
+			let observation = &observations[0];
+			assert_eq!(observation.host, "media.example");
+			assert_eq!(observation.sends, 2);
+			assert_eq!(observation.shadow_passed, 1);
+			assert_eq!(observation.shadow_waited, 1);
+			assert_eq!(observation.shadow_rejected, 0);
+			assert!(observation.shadow_wait_ms >= 499);
+			assert_eq!(observation.shadow_queue_peak, 1);
+
+			let mut extreme_config = throttle_config("slow.example");
+			let proactive = extreme_config
+				.proactive_hosts
+				.get_mut("slow.example")
+				.unwrap();
+			proactive.initial_requests_per_second = f64::MIN_POSITIVE;
+			proactive.min_requests_per_second = f64::MIN_POSITIVE;
+			proactive.max_requests_per_second = f64::MIN_POSITIVE;
+			let extreme_throttle = HostThrottle::new(&extreme_config).unwrap();
+			let slow = reqwest::Url::parse("https://slow.example/image.webp").unwrap();
+			for _ in 0..2 {
+				extreme_throttle
+					.acquire(&slow, Duration::from_secs(2))
+					.await
+					.unwrap();
+			}
+			let extreme_observations = extreme_throttle.take_observations().await;
+			assert_eq!(extreme_observations[0].shadow_passed, 1);
+			assert_eq!(extreme_observations[0].shadow_rejected, 1);
+		});
+	}
+
+	#[test]
+	fn proactive_shadow_aimd_deduplicates_and_respects_rate_bounds() {
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_time()
+			.build()
+			.unwrap();
+		runtime.block_on(async {
+			let mut config = throttle_config("media.example");
+			config
+				.proactive_hosts
+				.get_mut("media.example")
+				.unwrap()
+				.burst = 10;
+			let throttle = HostThrottle::new(&config).unwrap();
+			let target = reqwest::Url::parse("https://media.example/image.webp").unwrap();
+			let headers = reqwest::header::HeaderMap::new();
+
+			throttle
+				.observe_response(
+					&target,
+					reqwest::StatusCode::TOO_MANY_REQUESTS,
+					&headers,
+					false,
+				)
+				.await;
+			throttle
+				.observe_response(
+					&target,
+					reqwest::StatusCode::TOO_MANY_REQUESTS,
+					&headers,
+					false,
+				)
+				.await;
+			{
+				let mut states = throttle.states.lock().await;
+				let shadow = states["media.example"].proactive_shadow.as_ref().unwrap();
+				assert_eq!(shadow.rate_per_second, 1.0);
+				assert_eq!(shadow.estimated_limit, 1.8);
+				assert_eq!(shadow.learned_burst, 5);
+				assert_eq!(shadow.rate_limit_episodes, 1);
+				let shadow = states
+					.get_mut("media.example")
+					.unwrap()
+					.proactive_shadow
+					.as_mut()
+					.unwrap();
+				shadow.stable_since = Instant::now() - Duration::from_secs(121);
+				shadow.last_burst_adjustment = Instant::now() - Duration::from_secs(61);
+				shadow.burst_samples = VecDeque::from(vec![10; 10]);
+			}
+			throttle.take_observations().await;
+			assert_eq!(
+				throttle.states.lock().await["media.example"]
+					.proactive_shadow
+					.as_ref()
+					.unwrap()
+					.learned_burst,
+				5
+			);
+
+			{
+				let mut states = throttle.states.lock().await;
+				let state = states.get_mut("media.example").unwrap();
+				state.cooldown_until = Instant::now();
+				state.proactive_shadow.as_mut().unwrap().cooldown_until = Instant::now();
+			}
+			throttle
+				.observe_response(
+					&target,
+					reqwest::StatusCode::TOO_MANY_REQUESTS,
+					&headers,
+					false,
+				)
+				.await;
+			{
+				let mut states = throttle.states.lock().await;
+				let state = states.get_mut("media.example").unwrap();
+				state.window.shadow_waited = 1;
+				let shadow = state.proactive_shadow.as_mut().unwrap();
+				assert_eq!(shadow.rate_per_second, 0.5);
+				assert_eq!(shadow.learned_burst, 2);
+				assert_eq!(shadow.rate_limit_episodes, 2);
+				shadow.stable_since = Instant::now() - Duration::from_secs(120);
+				shadow.last_increase = Instant::now() - Duration::from_secs(60);
+				shadow.rate_per_second = 0.85;
+				shadow.estimated_limit = 0.9;
+				shadow.qualified_windows_since_increase = 2;
+			}
+			throttle
+				.observe_response(&target, reqwest::StatusCode::OK, &headers, false)
+				.await;
+			throttle.take_observations().await;
+			let states = throttle.states.lock().await;
+			assert_eq!(
+				states["media.example"]
+					.proactive_shadow
+					.as_ref()
+					.unwrap()
+					.rate_per_second,
+				0.9
+			);
+			assert_eq!(
+				states["media.example"]
+					.proactive_shadow
+					.as_ref()
+					.unwrap()
+					.estimated_limit,
+				0.9
+			);
+			drop(states);
+			{
+				let mut states = throttle.states.lock().await;
+				let state = states.get_mut("media.example").unwrap();
+				state.window.shadow_waited = 1;
+				let shadow = state.proactive_shadow.as_mut().unwrap();
+				shadow.last_increase = Instant::now() - Duration::from_secs(60);
+				shadow.qualified_windows_since_increase = 2;
+			}
+			throttle
+				.observe_response(&target, reqwest::StatusCode::OK, &headers, false)
+				.await;
+			throttle.take_observations().await;
+			let states = throttle.states.lock().await;
+			let shadow = states["media.example"].proactive_shadow.as_ref().unwrap();
+			assert_eq!(shadow.rate_per_second, 0.9);
+			assert_eq!(shadow.estimated_limit, 0.9);
+		});
+	}
+
+	#[test]
+	fn proactive_shadow_logs_recovery_blockers_and_limits_frequency() {
+		#[derive(Clone)]
+		struct LogWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+		impl std::io::Write for LogWriter {
+			fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+				self.0.lock().unwrap().extend_from_slice(bytes);
+				Ok(bytes.len())
+			}
+			fn flush(&mut self) -> std::io::Result<()> {
+				Ok(())
+			}
+		}
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_time()
+			.build()
+			.unwrap();
+		runtime.block_on(async {
+			let mut config = throttle_config("media.example");
+			config.queue_capacity = 64;
+			let throttle = HostThrottle::new(&config).unwrap();
+			let target = reqwest::Url::parse("https://media.example/image.webp").unwrap();
+			throttle.acquire(&target, Duration::ZERO).await.unwrap();
+			let mut states = throttle.states.lock().await;
+			let state = states.get_mut("media.example").unwrap();
+			let proactive = &config.proactive_hosts["media.example"];
+			let output = Arc::new(std::sync::Mutex::new(Vec::new()));
+			let writer = LogWriter(output.clone());
+			let subscriber = tracing_subscriber::fmt()
+				.without_time()
+				.with_ansi(false)
+				.with_writer(move || writer.clone())
+				.finish();
+			tracing::subscriber::with_default(subscriber, || {
+				let now = Instant::now();
+				let window = HostThrottleWindow {
+					shadow_passed: 1,
+					..HostThrottleWindow::default()
+				};
+				HostThrottle::adapt_proactive_shadow_window(
+					"media.example",
+					state,
+					proactive,
+					&window,
+					now,
+					64,
+					Duration::from_secs(10),
+				);
+				let text = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+				for reason in [
+					"proactive_recovery_deferred",
+					"quiet_period",
+					"insufficient_recovery_samples",
+					"reject_pressure_below_target",
+					"no_constrained_2xx",
+					"insufficient_burst_samples",
+					"burst_429_quiet_period",
+					"rate_429_quiet_period",
+					"no_passed_2xx",
+					"no_load_evidence",
+					"insufficient_qualified_windows",
+					"increase_interval",
+					"rate_quiet_remaining_secs=",
+				] {
+					assert!(text.contains(reason), "missing diagnostic {reason}: {text}");
+				}
+				output.lock().unwrap().clear();
+				HostThrottle::adapt_proactive_shadow_window(
+					"media.example",
+					state,
+					proactive,
+					&window,
+					now + Duration::from_secs(30),
+					64,
+					Duration::from_secs(10),
+				);
+				assert!(output.lock().unwrap().is_empty());
+				HostThrottle::adapt_proactive_shadow_window(
+					"media.example",
+					state,
+					proactive,
+					&HostThrottleWindow::default(),
+					now + Duration::from_secs(60),
+					64,
+					Duration::from_secs(10),
+				);
+				assert!(output.lock().unwrap().is_empty());
+				let shadow = state.proactive_shadow.as_mut().unwrap();
+				assert_eq!(shadow.last_recovery_log, Some(now));
+				shadow.stable_since = now - Duration::from_secs(121);
+				shadow.last_burst_blocking_429 = now - Duration::from_secs(21_601);
+				shadow.last_rate_blocking_429 = now;
+				shadow.last_burst_adjustment = now - Duration::from_secs(61);
+				shadow.last_increase = now - Duration::from_secs(61);
+				shadow.estimated_limit = shadow.rate_per_second;
+				shadow.qualified_windows_since_increase = 3;
+				shadow.recovery_sample_count = 1_000;
+				shadow.recovery_rejected = 100;
+				shadow.recovery_constrained_2xx = 90;
+				shadow.burst_samples = VecDeque::from(vec![5; 10]);
+				let responses = HostThrottleWindow {
+					shadow_passed_2xx: 1,
+					..HostThrottleWindow::default()
+				};
+				HostThrottle::adapt_proactive_shadow_window(
+					"media.example",
+					state,
+					proactive,
+					&responses,
+					now + Duration::from_secs(60),
+					64,
+					Duration::from_secs(10),
+				);
+				let text = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+				assert!(text.contains("burst_blockers=eligible"), "{text}");
+				assert!(
+					text.contains(
+						"rate_limit_blockers=burst_recovery_pending,rate_429_quiet_period"
+					),
+					"{text}"
+				);
+				assert!(text.contains("estimated_limit_reached"), "{text}");
+				assert!(!text.contains("insufficient_recovery_samples"), "{text}");
+				assert_eq!(state.proactive_shadow.as_ref().unwrap().learned_burst, 2);
+				output.lock().unwrap().clear();
+				let shadow = state.proactive_shadow.as_mut().unwrap();
+				shadow.learned_burst = 10;
+				shadow.burst_samples = VecDeque::from(vec![1; 10]);
+				shadow.last_rate_blocking_429 = now - Duration::from_secs(86_400);
+				shadow.recovery_sample_count = 1_000;
+				shadow.recovery_rejected = 100;
+				shadow.recovery_constrained_2xx = 90;
+				for _ in 0..3 {
+					shadow.wait_429.observe(
+						reqwest::StatusCode::TOO_MANY_REQUESTS,
+						now,
+						&proactive.wait_429,
+					);
+				}
+				HostThrottle::adapt_proactive_shadow_window(
+					"media.example",
+					state,
+					proactive,
+					&responses,
+					now + Duration::from_secs(120),
+					64,
+					Duration::from_secs(10),
+				);
+				let text = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+				assert!(text.contains("burst_target_reached"), "{text}");
+				assert!(
+					text.contains("rate_limit_blockers=wait_429_short_term_pause"),
+					"{text}"
+				);
+				assert!(text.contains("wait_response_count=3"), "{text}");
+				assert!(text.contains("wait_429_count=3"), "{text}");
+				assert!(text.contains("wait_429_pause_remaining_secs=180"), "{text}");
+				assert_eq!(
+					state.proactive_shadow.as_ref().unwrap().estimated_limit,
+					2.0
+				);
+				output.lock().unwrap().clear();
+				HostThrottle::adapt_proactive_shadow_window(
+					"media.example",
+					state,
+					proactive,
+					&responses,
+					now + Duration::from_secs(300),
+					64,
+					Duration::from_secs(10),
+				);
+				let text = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+				assert!(text.contains("rate_limit_blockers=eligible"), "{text}");
+				assert_eq!(
+					state.proactive_shadow.as_ref().unwrap().estimated_limit,
+					2.05
+				);
+				output.lock().unwrap().clear();
+				HostThrottle::log_proactive_recovery_deferred(
+					"media.example",
+					state.proactive_shadow.as_mut().unwrap(),
+					proactive,
+					&responses,
+					now + Duration::from_secs(360),
+					2,
+					true,
+				);
+				let text = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+				assert!(text.contains("rate_probe_target_pending"), "{text}");
+				output.lock().unwrap().clear();
+				state
+					.proactive_shadow
+					.as_mut()
+					.unwrap()
+					.rate_probe
+					.as_mut()
+					.unwrap()
+					.started = Some(now + Duration::from_secs(300));
+				HostThrottle::log_proactive_recovery_deferred(
+					"media.example",
+					state.proactive_shadow.as_mut().unwrap(),
+					proactive,
+					&responses,
+					now + Duration::from_secs(420),
+					2,
+					true,
+				);
+				let text = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+				assert!(text.contains("rate_probe_observation_period"), "{text}");
+				assert!(text.contains("insufficient_rate_probe_samples"), "{text}");
+				assert!(text.contains("rate_probe_remaining_secs=3480"), "{text}");
+				assert!(text.contains("rate_probe_new_samples=0"), "{text}");
+				output.lock().unwrap().clear();
+				let shadow = state.proactive_shadow.as_mut().unwrap();
+				shadow.learned_burst = 10;
+				shadow.burst_samples = VecDeque::from(vec![1; 60]);
+				shadow.burst_low_target_since = Some(now + Duration::from_secs(300));
+				HostThrottle::log_proactive_recovery_deferred(
+					"media.example",
+					shadow,
+					proactive,
+					&responses,
+					now + Duration::from_secs(480),
+					2,
+					true,
+				);
+				let text = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+				assert!(
+					text.contains("burst_decrease_blockers=burst_decrease_observation_period"),
+					"{text}"
+				);
+				assert!(
+					text.contains("burst_decrease_remaining_secs=1620"),
+					"{text}"
+				);
+				output.lock().unwrap().clear();
+				HostThrottle::log_proactive_recovery_deferred(
+					"media.example",
+					shadow,
+					proactive,
+					&responses,
+					now + Duration::from_secs(2_100),
+					2,
+					true,
+				);
+				let text = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+				assert!(text.contains("burst_decrease_blockers=eligible"), "{text}");
+			});
+		});
+	}
+
+	#[test]
+	fn proactive_shadow_burst_decrease_requires_sustained_low_target() {
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_time()
+			.build()
+			.unwrap();
+		runtime.block_on(async {
+			let mut config = throttle_config("media.example");
+			config.queue_capacity = 64;
+			config
+				.proactive_hosts
+				.get_mut("media.example")
+				.unwrap()
+				.burst = 10;
+			let throttle = HostThrottle::new(&config).unwrap();
+			let proactive = &config.proactive_hosts["media.example"];
+			let target = reqwest::Url::parse("https://media.example/image.webp").unwrap();
+			throttle.acquire(&target, Duration::ZERO).await.unwrap();
+			let mut states = throttle.states.lock().await;
+			let state = states.get_mut("media.example").unwrap();
+			let now = Instant::now();
+			let shadow = state.proactive_shadow.as_mut().unwrap();
+			shadow.stable_since = now - Duration::from_secs(121);
+			shadow.last_burst_adjustment = now - Duration::from_secs(61);
+			shadow.burst_bucket_count = 0;
+			let window = HostThrottleWindow {
+				shadow_passed: 1,
+				..HostThrottleWindow::default()
+			};
+			for (seconds, sample, count, burst, since) in [
+				(0, 1, 59, 10, None),
+				(1, 1, 60, 10, Some(1)),
+				(1_800, 1, 60, 10, Some(1)),
+				(1_801, 8, 60, 10, None),
+				(1_802, 1, 60, 10, Some(1_802)),
+				(3_601, 1, 60, 10, Some(1_802)),
+				(3_602, 1, 60, 9, None),
+				(3_662, 1, 60, 9, Some(3_662)),
+				(5_462, 1, 60, 8, None),
+			] {
+				state.proactive_shadow.as_mut().unwrap().burst_samples =
+					VecDeque::from(vec![sample; count]);
+				HostThrottle::adapt_proactive_shadow_window(
+					"media.example",
+					state,
+					proactive,
+					&window,
+					now + Duration::from_secs(seconds),
+					64,
+					Duration::from_secs(10),
+				);
+				let shadow = state.proactive_shadow.as_ref().unwrap();
+				assert_eq!(shadow.learned_burst, burst, "at {seconds}s");
+				assert_eq!(
+					shadow.burst_low_target_since,
+					since.map(|seconds| now + Duration::from_secs(seconds))
+				);
+			}
+			state
+				.proactive_shadow
+				.as_mut()
+				.unwrap()
+				.burst_low_target_since = Some(now + Duration::from_secs(5_462));
+			HostThrottle::observe_proactive_shadow_response(
+				"media.example",
+				state,
+				proactive,
+				reqwest::StatusCode::TOO_MANY_REQUESTS,
+				now + Duration::from_secs(5_463),
+				Duration::from_secs(5),
+				Some(ProactiveShadowDecision::Pass),
+			);
+			let shadow = state.proactive_shadow.as_ref().unwrap();
+			assert_eq!(shadow.learned_burst, 4);
+			assert!(shadow.burst_low_target_since.is_none());
+		});
+	}
+
+	#[test]
+	fn proactive_shadow_burst_decrease_configuration_defaults_and_validation() {
+		let mut legacy = serde_json::to_value(proactive_host_config()).unwrap();
+		legacy
+			.as_object_mut()
+			.unwrap()
+			.remove("burst_decrease_observation_secs");
+		let restored: ProactiveHostConfig = serde_json::from_value(legacy).unwrap();
+		assert_eq!(restored.burst_decrease_observation_secs, 1_800);
+		let mut config = throttle_config("media.example");
+		config
+			.proactive_hosts
+			.get_mut("media.example")
+			.unwrap()
+			.burst_decrease_observation_secs = 0;
+		assert!(HostThrottle::new(&config).is_err());
+	}
+
+	#[test]
+	fn proactive_shadow_learns_rate_and_burst_from_window_pressure() {
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_time()
+			.build()
+			.unwrap();
+		runtime.block_on(async {
+			let mut config = throttle_config("media.example");
+			config.queue_capacity = 256;
+			let proactive = config.proactive_hosts.get_mut("media.example").unwrap();
+			proactive.burst_recovery_quiet_period_secs = 1;
+			proactive.recovery_min_samples = 1;
+			let throttle = HostThrottle::new(&config).unwrap();
+			let target = reqwest::Url::parse("https://media.example/image.webp").unwrap();
+			throttle
+				.acquire(&target, Duration::from_secs(2))
+				.await
+				.unwrap();
+			{
+				let mut states = throttle.states.lock().await;
+				let state = states.get_mut("media.example").unwrap();
+				state.window.responses_2xx = 10;
+				state.window.shadow_passed_2xx = 10;
+				state.window.shadow_waited = 8;
+				state.window.shadow_waited_2xx = 8;
+				state.window.shadow_rejected = 2;
+				state.window.shadow_rejected_2xx = 2;
+				let shadow = state.proactive_shadow.as_mut().unwrap();
+				shadow.stable_since = Instant::now() - Duration::from_secs(121);
+				shadow.last_burst_blocking_429 = Instant::now() - Duration::from_secs(2);
+				shadow.last_rate_blocking_429 = Instant::now() - Duration::from_secs(2);
+				shadow.last_increase = Instant::now() - Duration::from_secs(61);
+				shadow.last_burst_adjustment = Instant::now() - Duration::from_secs(61);
+				shadow.qualified_windows_since_increase = 2;
+				shadow.burst_samples = VecDeque::from(vec![8; 10]);
+				shadow.burst_low_target_since = Some(Instant::now() - Duration::from_secs(600));
+			}
+
+			throttle.take_observations().await;
+			let states = throttle.states.lock().await;
+			let shadow = states["media.example"].proactive_shadow.as_ref().unwrap();
+			assert_eq!(shadow.rate_per_second, 2.1);
+			assert_eq!(shadow.learned_burst, 2);
+			assert!(shadow.burst_low_target_since.is_none());
+			assert_eq!(shadow.sample_count, 1);
+			assert_eq!(shadow.qualified_sample_count, 10);
+		});
+	}
+
+	#[test]
+	fn proactive_shadow_does_not_increase_without_load_evidence() {
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_time()
+			.build()
+			.unwrap();
+		runtime.block_on(async {
+			let throttle = HostThrottle::new(&throttle_config("media.example")).unwrap();
+			let target = reqwest::Url::parse("https://media.example/image.webp").unwrap();
+			let permit = throttle
+				.acquire(&target, Duration::from_secs(2))
+				.await
+				.unwrap();
+			throttle
+				.observe_response_with_shadow(
+					&target,
+					reqwest::StatusCode::OK,
+					&reqwest::header::HeaderMap::new(),
+					false,
+					permit.shadow_decision,
+				)
+				.await;
+			{
+				let mut states = throttle.states.lock().await;
+				let shadow = states
+					.get_mut("media.example")
+					.unwrap()
+					.proactive_shadow
+					.as_mut()
+					.unwrap();
+				shadow.stable_since = Instant::now() - Duration::from_secs(121);
+				shadow.last_increase = Instant::now() - Duration::from_secs(61);
+			}
+
+			throttle.take_observations().await;
+			let states = throttle.states.lock().await;
+			let shadow = states["media.example"].proactive_shadow.as_ref().unwrap();
+			assert_eq!(shadow.rate_per_second, 2.0);
+			assert_eq!(shadow.qualified_sample_count, 0);
+		});
+	}
+
+	#[test]
+	fn proactive_shadow_increases_at_load_evidence_threshold() {
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_time()
+			.build()
+			.unwrap();
+		runtime.block_on(async {
+			let throttle = HostThrottle::new(&throttle_config("media.example")).unwrap();
+			let target = reqwest::Url::parse("https://media.example/image.webp").unwrap();
+			throttle
+				.acquire(&target, Duration::from_secs(2))
+				.await
+				.unwrap();
+			{
+				let mut states = throttle.states.lock().await;
+				let state = states.get_mut("media.example").unwrap();
+				state.window.shadow_passed = 16;
+				state.window.shadow_passed_2xx = 16;
+				let shadow = state.proactive_shadow.as_mut().unwrap();
+				shadow.stable_since = Instant::now() - Duration::from_secs(121);
+				shadow.last_increase = Instant::now() - Duration::from_secs(61);
+				shadow.qualified_windows_since_increase = 2;
+			}
+
+			throttle.take_observations().await;
+			let states = throttle.states.lock().await;
+			let shadow = states["media.example"].proactive_shadow.as_ref().unwrap();
+			assert_eq!(shadow.rate_per_second, 2.1);
+			assert_eq!(shadow.qualified_sample_count, 16);
+		});
+	}
+
+	#[test]
+	fn proactive_shadow_wait_429_configuration_defaults_and_validation() {
+		let partial: Wait429Config =
+			serde_json::from_value(serde_json::json!({"max_ratio": 0.1})).unwrap();
+		assert_eq!(partial.window_secs, 300);
+		assert_eq!(partial.max_ratio, 0.1);
+		let mut legacy = serde_json::to_value(proactive_host_config()).unwrap();
+		legacy.as_object_mut().unwrap().remove("wait_429");
+		let legacy: ProactiveHostConfig = serde_json::from_value(legacy).unwrap();
+		assert_eq!(legacy.wait_429.pause_secs, 300);
+		let invalid = [
+			Wait429Config {
+				window_secs: 0,
+				..Wait429Config::default()
+			},
+			Wait429Config {
+				window_secs: 3_601,
+				..Wait429Config::default()
+			},
+			Wait429Config {
+				min_samples: 0,
+				..Wait429Config::default()
+			},
+			Wait429Config {
+				max_ratio: 0.0,
+				..Wait429Config::default()
+			},
+			Wait429Config {
+				max_ratio: f64::NAN,
+				..Wait429Config::default()
+			},
+			Wait429Config {
+				max_ratio: 1.01,
+				..Wait429Config::default()
+			},
+			Wait429Config {
+				consecutive_threshold: 0,
+				..Wait429Config::default()
+			},
+			Wait429Config {
+				pause_secs: 0,
+				..Wait429Config::default()
+			},
+			Wait429Config {
+				pause_secs: 86_401,
+				..Wait429Config::default()
+			},
+		];
+		for wait in invalid {
+			let mut config = throttle_config("media.example");
+			config
+				.proactive_hosts
+				.get_mut("media.example")
+				.unwrap()
+				.wait_429 = wait;
+			assert!(HostThrottle::new(&config).is_err());
+		}
+	}
+
+	#[test]
+	fn proactive_shadow_wait_429_ratio_requires_samples_and_expires() {
+		let now = Instant::now();
+		let config = Wait429Config::default();
+		let mut low_ratio = Wait429State::default();
+		for _ in 0..100 {
+			low_ratio.observe(reqwest::StatusCode::OK, now, &config);
+		}
+		low_ratio.observe(reqwest::StatusCode::TOO_MANY_REQUESTS, now, &config);
+		assert_eq!(low_ratio.counts(now, &config), (101, 1));
+		assert!(low_ratio.pause_remaining(now).is_zero());
+		let mut sparse = Wait429State::default();
+		for status in [
+			reqwest::StatusCode::TOO_MANY_REQUESTS,
+			reqwest::StatusCode::OK,
+			reqwest::StatusCode::TOO_MANY_REQUESTS,
+		] {
+			sparse.observe(status, now, &config);
+		}
+		assert!(sparse.pause_remaining(now).is_zero());
+		let mut high_ratio = Wait429State::default();
+		for _ in 0..19 {
+			high_ratio.observe(reqwest::StatusCode::OK, now, &config);
+		}
+		high_ratio.observe(reqwest::StatusCode::TOO_MANY_REQUESTS, now, &config);
+		assert_eq!(high_ratio.counts(now, &config), (20, 1));
+		assert_eq!(high_ratio.pause_remaining(now), Duration::from_secs(300));
+		high_ratio.observe(
+			reqwest::StatusCode::TOO_MANY_REQUESTS,
+			now + Duration::from_secs(1),
+			&config,
+		);
+		assert_eq!(
+			high_ratio.paused_until,
+			Some(now + Duration::from_secs(301))
+		);
+		high_ratio.observe(
+			reqwest::StatusCode::OK,
+			now + Duration::from_secs(2),
+			&config,
+		);
+		assert_eq!(
+			high_ratio.paused_until,
+			Some(now + Duration::from_secs(301))
+		);
+		assert_eq!(
+			high_ratio.counts(now + Duration::from_secs(300), &config),
+			(2, 1)
+		);
+		assert!(high_ratio
+			.pause_remaining(now + Duration::from_secs(301))
+			.is_zero());
+		assert_eq!(
+			high_ratio.counts(now + Duration::from_secs(302), &config),
+			(0, 0)
+		);
+	}
+
+	#[test]
+	fn proactive_shadow_wait_429_consecutive_resets_on_response_and_idle() {
+		let now = Instant::now();
+		let config = Wait429Config {
+			min_samples: 100,
+			..Wait429Config::default()
+		};
+		let mut state = Wait429State::default();
+		for (offset, status) in [
+			(0, reqwest::StatusCode::TOO_MANY_REQUESTS),
+			(1, reqwest::StatusCode::TOO_MANY_REQUESTS),
+			(2, reqwest::StatusCode::OK),
+			(3, reqwest::StatusCode::TOO_MANY_REQUESTS),
+			(4, reqwest::StatusCode::TOO_MANY_REQUESTS),
+		] {
+			state.observe(status, now + Duration::from_secs(offset), &config);
+		}
+		assert_eq!(state.consecutive, 2);
+		assert!(state
+			.pause_remaining(now + Duration::from_secs(4))
+			.is_zero());
+		state.observe(
+			reqwest::StatusCode::TOO_MANY_REQUESTS,
+			now + Duration::from_secs(5),
+			&config,
+		);
+		assert_eq!(
+			state.pause_remaining(now + Duration::from_secs(5)),
+			Duration::from_secs(300)
+		);
+		state.observe(
+			reqwest::StatusCode::TOO_MANY_REQUESTS,
+			now + Duration::from_secs(306),
+			&config,
+		);
+		assert_eq!(state.consecutive, 1);
+		assert_eq!(
+			state.counts(now + Duration::from_secs(306), &config),
+			(1, 1)
+		);
+		assert!(state
+			.pause_remaining(now + Duration::from_secs(306))
+			.is_zero());
+	}
+
+	#[test]
+	fn proactive_shadow_wait_429_pauses_only_short_term_rate_recovery() {
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_time()
+			.build()
+			.unwrap();
+		runtime.block_on(async {
+			let mut config = throttle_config("media.example");
+			config.queue_capacity = 64;
+			let proactive = config.proactive_hosts.get_mut("media.example").unwrap();
+			proactive.burst = 10;
+			proactive.initial_estimated_limit = Some(2.0);
+			proactive.recovery_min_samples = 1;
+			let throttle = HostThrottle::new(&config).unwrap();
+			let proactive = &config.proactive_hosts["media.example"];
+			let target = reqwest::Url::parse("https://media.example/image.webp").unwrap();
+			throttle.acquire(&target, Duration::ZERO).await.unwrap();
+			let mut states = throttle.states.lock().await;
+			let state = states.get_mut("media.example").unwrap();
+			let now = Instant::now();
+			let shadow = state.proactive_shadow.as_mut().unwrap();
+			shadow.stable_since = now - Duration::from_secs(121);
+			shadow.last_burst_blocking_429 = now - Duration::from_secs(86_401);
+			shadow.last_rate_blocking_429 = now - Duration::from_secs(86_401);
+			shadow.last_increase = now - Duration::from_secs(61);
+			shadow.burst_samples = VecDeque::from(vec![1; 10]);
+			let passed_clock = shadow.last_rate_blocking_429;
+			let window = HostThrottleWindow {
+				shadow_passed: 1,
+				shadow_passed_2xx: 1,
+				shadow_rejected: 2,
+				shadow_rejected_2xx: 2,
+				..HostThrottleWindow::default()
+			};
+			HostThrottle::observe_proactive_shadow_response(
+				"media.example",
+				state,
+				proactive,
+				reqwest::StatusCode::TOO_MANY_REQUESTS,
+				now,
+				Duration::from_secs(5),
+				Some(ProactiveShadowDecision::Wait),
+			);
+			HostThrottle::adapt_proactive_shadow_window(
+				"media.example",
+				state,
+				proactive,
+				&window,
+				now,
+				64,
+				Duration::from_secs(10),
+			);
+			assert_eq!(
+				state.proactive_shadow.as_ref().unwrap().estimated_limit,
+				2.05
+			);
+			assert_eq!(
+				state
+					.proactive_shadow
+					.as_ref()
+					.unwrap()
+					.last_rate_blocking_429,
+				passed_clock
+			);
+			state.proactive_shadow.as_mut().unwrap().estimated_limit = 2.0;
+			state.proactive_shadow.as_mut().unwrap().rate_probe = None;
+			for _ in 0..2 {
+				HostThrottle::observe_proactive_shadow_response(
+					"media.example",
+					state,
+					proactive,
+					reqwest::StatusCode::TOO_MANY_REQUESTS,
+					now,
+					Duration::from_secs(5),
+					Some(ProactiveShadowDecision::Wait),
+				);
+			}
+			HostThrottle::adapt_proactive_shadow_window(
+				"media.example",
+				state,
+				proactive,
+				&window,
+				now,
+				64,
+				Duration::from_secs(10),
+			);
+			assert_eq!(
+				state.proactive_shadow.as_ref().unwrap().estimated_limit,
+				2.0
+			);
+			HostThrottle::adapt_proactive_shadow_window(
+				"media.example",
+				state,
+				proactive,
+				&window,
+				now + Duration::from_secs(299),
+				64,
+				Duration::from_secs(10),
+			);
+			assert_eq!(
+				state.proactive_shadow.as_ref().unwrap().estimated_limit,
+				2.0
+			);
+			HostThrottle::adapt_proactive_shadow_window(
+				"media.example",
+				state,
+				proactive,
+				&window,
+				now + Duration::from_secs(300),
+				64,
+				Duration::from_secs(10),
+			);
+			assert_eq!(
+				state.proactive_shadow.as_ref().unwrap().estimated_limit,
+				2.05
+			);
+			let pass_incident = now + Duration::from_secs(301);
+			HostThrottle::observe_proactive_shadow_response(
+				"media.example",
+				state,
+				proactive,
+				reqwest::StatusCode::TOO_MANY_REQUESTS,
+				pass_incident,
+				Duration::from_secs(5),
+				Some(ProactiveShadowDecision::Pass),
+			);
+			let limit = state.proactive_shadow.as_ref().unwrap().estimated_limit;
+			assert_eq!(
+				state
+					.proactive_shadow
+					.as_ref()
+					.unwrap()
+					.last_rate_blocking_429,
+				pass_incident
+			);
+			HostThrottle::adapt_proactive_shadow_window(
+				"media.example",
+				state,
+				proactive,
+				&window,
+				pass_incident + Duration::from_secs(86_399),
+				64,
+				Duration::from_secs(10),
+			);
+			assert_eq!(
+				state.proactive_shadow.as_ref().unwrap().estimated_limit,
+				limit
+			);
+			HostThrottle::adapt_proactive_shadow_window(
+				"media.example",
+				state,
+				proactive,
+				&window,
+				pass_incident + Duration::from_secs(86_400),
+				64,
+				Duration::from_secs(10),
+			);
+			assert!(state.proactive_shadow.as_ref().unwrap().estimated_limit > limit);
+			assert_eq!(state.window.shadow_waited_responses, 3);
+			assert_eq!(state.window.shadow_waited_429, 3);
+			assert_eq!(state.window.shadow_passed_responses, 1);
+			assert_eq!(state.window.shadow_passed_429, 1);
+		});
+	}
+
+	#[test]
+	fn proactive_shadow_wait_429_state_survives_restore_and_migrates_legacy_clock() {
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_time()
+			.build()
+			.unwrap();
+		runtime.block_on(async {
+			let config = throttle_config("media.example");
+			let proactive = &config.proactive_hosts["media.example"];
+			let throttle = HostThrottle::new(&config).unwrap();
+			let target = reqwest::Url::parse("https://media.example/image.webp").unwrap();
+			throttle.acquire(&target, Duration::ZERO).await.unwrap();
+			let mut states = throttle.states.lock().await;
+			let shadow = states
+				.get_mut("media.example")
+				.unwrap()
+				.proactive_shadow
+				.as_mut()
+				.unwrap();
+			let now = Instant::now();
+			shadow.last_burst_blocking_429 = now - Duration::from_secs(86_401);
+			shadow.last_rate_blocking_429 = now - Duration::from_secs(10);
+			for _ in 0..3 {
+				shadow.wait_429.observe(
+					reqwest::StatusCode::TOO_MANY_REQUESTS,
+					now,
+					&proactive.wait_429,
+				);
+			}
+			let bytes = serde_json::to_vec(&SavedProactiveState::capture(shadow, now)).unwrap();
+			let saved: SavedProactiveState = serde_json::from_slice(&bytes).unwrap();
+			let restarted = now + Duration::from_secs(3_600);
+			saved.restore(shadow, restarted, &proactive.wait_429);
+			assert_eq!(
+				shadow.wait_429.counts(restarted, &proactive.wait_429),
+				(3, 3)
+			);
+			assert_eq!(shadow.wait_429.consecutive, 3);
+			assert_eq!(
+				shadow.wait_429.pause_remaining(restarted),
+				Duration::from_secs(300)
+			);
+			let saved: SavedProactiveState = serde_json::from_slice(&bytes).unwrap();
+			let shorter = Wait429Config {
+				pause_secs: 60,
+				..Wait429Config::default()
+			};
+			saved.restore(shadow, restarted, &shorter);
+			assert_eq!(
+				shadow.wait_429.pause_remaining(restarted),
+				Duration::from_secs(60)
+			);
+			let mut legacy: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+			legacy.as_object_mut().unwrap().remove("wait_429");
+			let saved: SavedProactiveState = serde_json::from_value(legacy).unwrap();
+			shadow.wait_429 = Wait429State::default();
+			saved.restore(shadow, restarted, &proactive.wait_429);
+			assert_eq!(
+				shadow.last_rate_blocking_429,
+				shadow.last_burst_blocking_429
+			);
+			assert_eq!(
+				restarted.duration_since(shadow.last_rate_blocking_429),
+				Duration::from_secs(86_401)
+			);
+			assert!(shadow.wait_429.pause_remaining(restarted).is_zero());
+		});
+	}
+
+	#[test]
+	fn proactive_shadow_429_blocks_recovery_by_decision() {
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_time()
+			.build()
+			.unwrap();
+		runtime.block_on(async {
+			let throttle = HostThrottle::new(&throttle_config("media.example")).unwrap();
+			let target = reqwest::Url::parse("https://media.example/image.webp").unwrap();
+			let headers = reqwest::header::HeaderMap::new();
+
+			let passed = throttle
+				.acquire(&target, Duration::from_secs(2))
+				.await
+				.unwrap();
+			assert_eq!(passed.shadow_decision, Some(ProactiveShadowDecision::Pass));
+			{
+				let mut states = throttle.states.lock().await;
+				let shadow = states
+					.get_mut("media.example")
+					.unwrap()
+					.proactive_shadow
+					.as_mut()
+					.unwrap();
+				shadow.stable_since = Instant::now() - Duration::from_secs(1_000);
+				shadow.last_burst_blocking_429 = Instant::now() - Duration::from_secs(1_000);
+				shadow.last_rate_blocking_429 = Instant::now() - Duration::from_secs(1_000);
+				shadow.recovery_sample_count = 100;
+				shadow.recovery_rejected = 50;
+				shadow.recovery_constrained_2xx = 50;
+				shadow.burst_samples = VecDeque::from(vec![5; 10]);
+			}
+
+			throttle
+				.observe_response_with_shadow(
+					&target,
+					reqwest::StatusCode::TOO_MANY_REQUESTS,
+					&headers,
+					false,
+					Some(ProactiveShadowDecision::Reject),
+				)
+				.await;
+			let states = throttle.states.lock().await;
+			let shadow = states["media.example"].proactive_shadow.as_ref().unwrap();
+			assert_eq!(shadow.rate_per_second, 2.0);
+			assert_eq!(shadow.recovery_sample_count, 100);
+			assert_eq!(shadow.recovery_rejected, 50);
+			assert_eq!(shadow.recovery_constrained_2xx, 50);
+			assert_eq!(shadow.burst_samples.len(), 10);
+			assert!(shadow.stable_since.elapsed() >= Duration::from_secs(1_000));
+			assert!(shadow.last_burst_blocking_429.elapsed() >= Duration::from_secs(1_000));
+			assert!(shadow.last_rate_blocking_429.elapsed() >= Duration::from_secs(1_000));
+			drop(states);
+
+			throttle
+				.observe_response_with_shadow(
+					&target,
+					reqwest::StatusCode::TOO_MANY_REQUESTS,
+					&headers,
+					false,
+					Some(ProactiveShadowDecision::Wait),
+				)
+				.await;
+			let states = throttle.states.lock().await;
+			let shadow = states["media.example"].proactive_shadow.as_ref().unwrap();
+			assert_eq!(shadow.rate_per_second, 2.0);
+			assert_eq!(shadow.recovery_sample_count, 100);
+			assert_eq!(shadow.burst_samples.len(), 10);
+			assert!(shadow.last_burst_blocking_429.elapsed() >= Duration::from_secs(1_000));
+			assert!(shadow.last_rate_blocking_429.elapsed() >= Duration::from_secs(1_000));
+			assert_eq!(
+				shadow
+					.wait_429
+					.counts(Instant::now(), &Wait429Config::default()),
+				(1, 1)
+			);
+			assert!(shadow.wait_429.pause_remaining(Instant::now()).is_zero());
+			drop(states);
+
+			throttle
+				.observe_response_with_shadow(
+					&target,
+					reqwest::StatusCode::TOO_MANY_REQUESTS,
+					&headers,
+					false,
+					Some(ProactiveShadowDecision::Pass),
+				)
+				.await;
+			let states = throttle.states.lock().await;
+			let shadow = states["media.example"].proactive_shadow.as_ref().unwrap();
+			assert_eq!(shadow.rate_per_second, 1.0);
+			assert_eq!(shadow.recovery_sample_count, 0);
+			assert!(shadow.burst_samples.is_empty());
+			assert!(shadow.stable_since.elapsed() < Duration::from_secs(1));
+			assert!(shadow.last_burst_blocking_429.elapsed() < Duration::from_secs(1));
+			assert!(shadow.last_rate_blocking_429.elapsed() < Duration::from_secs(1));
+		});
+	}
+
+	#[test]
+	fn proactive_shadow_recovers_estimated_limit_after_burst_is_sufficient() {
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_time()
+			.build()
+			.unwrap();
+		runtime.block_on(async {
+			let mut config = throttle_config("media.example");
+			let proactive = config.proactive_hosts.get_mut("media.example").unwrap();
+			proactive.initial_estimated_limit = Some(2.0);
+			proactive.burst = 10;
+			proactive.recovery_min_samples = 1;
+			proactive.rate_recovery_quiet_period_secs = 1;
+			let throttle = HostThrottle::new(&config).unwrap();
+			let target = reqwest::Url::parse("https://media.example/image.webp").unwrap();
+			throttle
+				.acquire(&target, Duration::from_secs(2))
+				.await
+				.unwrap();
+
+			{
+				let mut states = throttle.states.lock().await;
+				let state = states.get_mut("media.example").unwrap();
+				state.window.shadow_passed = 1;
+				state.window.shadow_passed_2xx = 1;
+				state.window.shadow_rejected = 2;
+				state.window.shadow_rejected_2xx = 2;
+				let shadow = state.proactive_shadow.as_mut().unwrap();
+				shadow.stable_since = Instant::now() - Duration::from_secs(121);
+				shadow.last_burst_blocking_429 = Instant::now() - Duration::from_secs(2);
+				shadow.last_rate_blocking_429 = Instant::now() - Duration::from_secs(2);
+				shadow.last_increase = Instant::now() - Duration::from_secs(61);
+				shadow.qualified_windows_since_increase = 2;
+				shadow.burst_samples = VecDeque::from(vec![1; 10]);
+			}
+
+			throttle.take_observations().await;
+			let mut states = throttle.states.lock().await;
+			let state = states.get_mut("media.example").unwrap();
+			let shadow = state.proactive_shadow.as_ref().unwrap();
+			assert_eq!(shadow.learned_burst, 10);
+			assert_eq!(shadow.estimated_limit, 2.05);
+			assert_eq!(shadow.rate_per_second, 2.05);
+			assert_eq!(shadow.recovery_sample_count, 0);
+			let proactive = &config.proactive_hosts["media.example"];
+			let probe = shadow.rate_probe.as_ref().unwrap();
+			let started = probe.started.unwrap();
+			let baseline = probe.initial_sample_count;
+			assert!(!probe.ready(
+				started + Duration::from_secs(3_599),
+				baseline + 1_000,
+				proactive
+			));
+			let window = HostThrottleWindow {
+				shadow_passed: 1,
+				shadow_passed_2xx: 1,
+				shadow_rejected: 2,
+				shadow_rejected_2xx: 2,
+				..HostThrottleWindow::default()
+			};
+			for (samples, expected) in [(999, 2.05), (1_000, 2.10)] {
+				state.proactive_shadow.as_mut().unwrap().sample_count = baseline + samples;
+				HostThrottle::adapt_proactive_shadow_window(
+					"media.example",
+					state,
+					proactive,
+					&window,
+					started + Duration::from_secs(3_600),
+					64,
+					Duration::from_secs(10),
+				);
+				assert!(
+					(state.proactive_shadow.as_ref().unwrap().estimated_limit - expected).abs()
+						< 1e-10
+				);
+			}
+			let shadow = state.proactive_shadow.as_mut().unwrap();
+			assert!(shadow.rate_probe.as_ref().unwrap().started.is_none());
+			let pending: SavedProactiveState = serde_json::from_value(
+				serde_json::to_value(SavedProactiveState::capture(
+					shadow,
+					started + Duration::from_secs(3_600),
+				))
+				.unwrap(),
+			)
+			.unwrap();
+			pending.restore(
+				shadow,
+				started + Duration::from_secs(3_601),
+				&proactive.wait_429,
+			);
+			assert!(shadow.rate_probe.as_ref().unwrap().started.is_none());
+			assert!(!shadow.rate_probe.as_ref().unwrap().ready(
+				started + Duration::from_secs(10_000),
+				baseline + 10_000,
+				proactive
+			));
+			HostThrottle::adapt_proactive_shadow_window(
+				"media.example",
+				state,
+				proactive,
+				&window,
+				started + Duration::from_secs(3_602),
+				64,
+				Duration::from_secs(10),
+			);
+			assert_eq!(
+				state
+					.proactive_shadow
+					.as_ref()
+					.unwrap()
+					.rate_probe
+					.as_ref()
+					.unwrap()
+					.started,
+				Some(started + Duration::from_secs(3_602))
+			);
+			HostThrottle::observe_proactive_shadow_response(
+				"media.example",
+				state,
+				proactive,
+				reqwest::StatusCode::TOO_MANY_REQUESTS,
+				started + Duration::from_secs(3_603),
+				Duration::from_secs(5),
+				Some(ProactiveShadowDecision::Pass),
+			);
+			let shadow = state.proactive_shadow.as_ref().unwrap();
+			assert!(shadow.rate_probe.is_none());
+			assert!(shadow.estimated_limit < 2.10);
+			assert_eq!(
+				shadow.last_rate_blocking_429,
+				started + Duration::from_secs(3_603)
+			);
+		});
+	}
+
+	#[test]
+	fn host_throttle_bypasses_until_429_then_waits_and_recovers() {
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_time()
+			.build()
+			.unwrap();
+		runtime.block_on(async {
+			let throttle = HostThrottle::with_limits(1.0, 2, Duration::from_secs(2), 16, 8);
+			let target = reqwest::Url::parse("https://throttled.example/image.webp").unwrap();
+			let other = reqwest::Url::parse("https://example.com/image.webp").unwrap();
+
+			for _ in 0..10 {
+				let permit = throttle
+					.acquire(&target, Duration::from_secs(2))
+					.await
+					.unwrap();
+				assert!(!permit.throttled);
+			}
+
+			let mut headers = reqwest::header::HeaderMap::new();
+			headers.insert(reqwest::header::RETRY_AFTER, "1".parse().unwrap());
+			throttle
+				.observe_response(
+					&target,
+					reqwest::StatusCode::TOO_MANY_REQUESTS,
+					&headers,
+					false,
+				)
+				.await;
+			assert!(throttle.is_recovering(&target).await);
+			let started = Instant::now();
+			let permit = throttle
+				.acquire(&target, Duration::from_secs(2))
+				.await
+				.unwrap();
+			assert!(permit.throttled);
+			assert!(started.elapsed() >= Duration::from_millis(900));
+			let unaffected = throttle
+				.acquire(&other, Duration::from_millis(1))
+				.await
+				.unwrap();
+			assert!(!unaffected.throttled);
+			throttle
+				.observe_response(&target, reqwest::StatusCode::OK, &headers, true)
+				.await;
+			drop(permit);
+		});
+	}
+
+	#[test]
+	fn retry_after_supports_seconds_and_http_dates() {
+		let mut headers = reqwest::header::HeaderMap::new();
+		headers.insert(reqwest::header::RETRY_AFTER, "0".parse().unwrap());
+		assert_eq!(parse_retry_after(&headers), None);
+
+		headers.insert(reqwest::header::RETRY_AFTER, "12".parse().unwrap());
+		assert_eq!(parse_retry_after(&headers), Some(Duration::from_secs(12)));
+
+		let retry_at = SystemTime::now() + Duration::from_secs(30);
+		headers.insert(
+			reqwest::header::RETRY_AFTER,
+			httpdate::fmt_http_date(retry_at).parse().unwrap(),
+		);
+		let parsed = parse_retry_after(&headers).unwrap();
+		assert!(parsed >= Duration::from_secs(29));
+		assert!(parsed <= Duration::from_secs(30));
+	}
+
+	#[test]
+	fn rate_limit_header_snapshot_captures_diagnostic_headers() {
+		let mut headers = reqwest::header::HeaderMap::new();
+		headers.insert(reqwest::header::RETRY_AFTER, "12".parse().unwrap());
+		headers.insert("ratelimit-limit", "120".parse().unwrap());
+		headers.insert("ratelimit-remaining", "0".parse().unwrap());
+		headers.insert("ratelimit-reset", "9".parse().unwrap());
+		headers.insert("ratelimit-policy", "120;w=60".parse().unwrap());
+		headers.insert("x-ratelimit-limit", "120".parse().unwrap());
+		headers.insert("x-ratelimit-remaining", "0".parse().unwrap());
+		headers.insert("x-ratelimit-reset", "9".parse().unwrap());
+		headers.insert("server", "cloudflare".parse().unwrap());
+		headers.insert("cf-ray", "test-ray-NRT".parse().unwrap());
+
+		let snapshot = RateLimitHeaderSnapshot::from_headers(&headers);
+		assert_eq!(snapshot.retry_after.as_deref(), Some("12"));
+		assert_eq!(snapshot.retry_after_ms, Some(12_000));
+		assert_eq!(snapshot.ratelimit_limit.as_deref(), Some("120"));
+		assert_eq!(snapshot.ratelimit_remaining.as_deref(), Some("0"));
+		assert_eq!(snapshot.ratelimit_reset.as_deref(), Some("9"));
+		assert_eq!(snapshot.ratelimit_policy.as_deref(), Some("120;w=60"));
+		assert_eq!(snapshot.x_ratelimit_limit.as_deref(), Some("120"));
+		assert_eq!(snapshot.x_ratelimit_remaining.as_deref(), Some("0"));
+		assert_eq!(snapshot.x_ratelimit_reset.as_deref(), Some("9"));
+		assert_eq!(snapshot.server.as_deref(), Some("cloudflare"));
+		assert_eq!(snapshot.cf_ray.as_deref(), Some("test-ray-NRT"));
+	}
+
+	#[test]
+	fn negative_cache_response_preserves_status_and_disables_client_caching() {
+		let config = base_config();
+		let params = RequestParams {
+			url: "https://example.com/missing.png".to_owned(),
+			r#static: None,
+			emoji: None,
+			avatar: None,
+			preview: None,
+			badge: None,
+			fallback: None,
+		};
+		let response = build_negative_response(404, &params, &config, &Arc::new(vec![1, 2, 3]));
+		assert_eq!(response.status(), axum::http::StatusCode::NOT_FOUND);
+		assert_eq!(
+			response.headers().get("X-Proxy-Error").unwrap(),
+			"status:404"
+		);
+		assert_eq!(response.headers().get("Cache-Control").unwrap(), "no-store");
+	}
+
+	#[test]
+	fn negative_cache_response_honors_fallback() {
+		let config = base_config();
+		let params = RequestParams {
+			url: "https://example.com/gone.png".to_owned(),
+			r#static: None,
+			emoji: None,
+			avatar: None,
+			preview: None,
+			badge: None,
+			fallback: Some("1".to_owned()),
+		};
+		let response = build_negative_response(410, &params, &config, &Arc::new(vec![1, 2, 3]));
+		assert_eq!(response.status(), axum::http::StatusCode::OK);
+		assert_eq!(response.headers().get("Content-Type").unwrap(), "image/png");
+		assert_eq!(
+			response.headers().get("X-Proxy-Error").unwrap(),
+			"status:410"
+		);
+	}
+
+	#[test]
+	fn host_throttle_reduces_rate_on_429_and_recovers_on_success() {
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_time()
+			.build()
+			.unwrap();
+		runtime.block_on(async {
+			let throttle = HostThrottle::with_limits(2.0, 30, Duration::from_secs(5), 16, 64);
+			let target = reqwest::Url::parse("https://adaptive.example/image.webp").unwrap();
+			let headers = reqwest::header::HeaderMap::new();
+
+			throttle
+				.observe_response(
+					&target,
+					reqwest::StatusCode::TOO_MANY_REQUESTS,
+					&headers,
+					false,
+				)
+				.await;
+			assert_eq!(throttle.rate_for(&target).await, Some(1.0));
+			throttle
+				.observe_response(
+					&target,
+					reqwest::StatusCode::TOO_MANY_REQUESTS,
+					&headers,
+					false,
+				)
+				.await;
+			assert_eq!(throttle.rate_for(&target).await, Some(1.0));
+			throttle
+				.observe_response(&target, reqwest::StatusCode::OK, &headers, false)
+				.await;
+			assert_eq!(throttle.rate_for(&target).await, Some(1.0));
+			assert!(throttle.is_recovering(&target).await);
+			throttle
+				.observe_response(
+					&target,
+					reqwest::StatusCode::TOO_MANY_REQUESTS,
+					&headers,
+					true,
+				)
+				.await;
+			assert_eq!(throttle.rate_for(&target).await, Some(1.0));
+
+			// Late successes of requests sent before the 429 must not end the cooldown early.
+			for _ in 0..HOST_THROTTLE_RECOVERY_SUCCESSES {
+				throttle
+					.observe_response(&target, reqwest::StatusCode::OK, &headers, true)
+					.await;
+			}
+			assert_eq!(throttle.rate_for(&target).await, Some(1.0));
+			assert!(throttle.is_recovering(&target).await);
+
+			throttle
+				.states
+				.lock()
+				.await
+				.get_mut("adaptive.example")
+				.unwrap()
+				.cooldown_until = Instant::now();
+			for _ in 0..HOST_THROTTLE_RECOVERY_SUCCESSES {
+				assert!(throttle.is_recovering(&target).await);
+				throttle
+					.observe_response(&target, reqwest::StatusCode::OK, &headers, true)
+					.await;
+			}
+			assert_eq!(throttle.rate_for(&target).await, Some(2.0));
+			assert!(!throttle.is_recovering(&target).await);
+		});
+	}
+
+	#[test]
+	fn host_throttle_observation_records_and_resets_window() {
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_time()
+			.build()
+			.unwrap();
+		runtime.block_on(async {
+			let mut throttle = HostThrottle::with_limits(1.0, 2, Duration::from_millis(10), 16, 8);
+			throttle
+				.observation_hosts
+				.insert("observed.example".to_owned());
+			let target = reqwest::Url::parse("https://observed.example/image.webp").unwrap();
+			let mut headers = reqwest::header::HeaderMap::new();
+			headers.insert(reqwest::header::RETRY_AFTER, "1".parse().unwrap());
+
+			let permit = throttle
+				.acquire(&target, Duration::from_millis(10))
+				.await
+				.unwrap();
+			throttle
+				.observe_response(
+					&target,
+					reqwest::StatusCode::TOO_MANY_REQUESTS,
+					&headers,
+					false,
+				)
+				.await;
+			drop(permit);
+			assert!(throttle
+				.acquire(&target, Duration::from_millis(10))
+				.await
+				.is_err());
+
+			let observations = throttle.take_observations().await;
+			assert_eq!(observations.len(), 1);
+			let observation = &observations[0];
+			assert_eq!(observation.host, "observed.example");
+			assert_eq!(observation.sends, 1);
+			assert_eq!(observation.responses_429, 1);
+			assert_eq!(observation.rejected, 1);
+			assert_eq!(observation.queue_peak, 1);
+			assert!(observation.recovering);
+
+			let reset = throttle.take_observations().await;
+			assert!(reset.is_empty());
+		});
+	}
+
+	#[test]
+	fn host_throttle_recovery_wait_uses_remaining_budget_without_double_shadow_count() {
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_time()
+			.build()
+			.unwrap();
+		runtime.block_on(async {
+			let mut config = throttle_config("media.example");
+			config.max_wait_ms = 10;
+			let throttle = HostThrottle::new(&config).unwrap();
+			let target = reqwest::Url::parse("https://media.example/image.webp").unwrap();
+			let permit = throttle
+				.acquire(&target, Duration::from_millis(200))
+				.await
+				.unwrap();
+			throttle
+				.observe_response(
+					&target,
+					reqwest::StatusCode::TOO_MANY_REQUESTS,
+					&reqwest::header::HeaderMap::new(),
+					false,
+				)
+				.await;
+			drop(permit);
+			{
+				let mut states = throttle.states.lock().await;
+				states.get_mut("media.example").unwrap().cooldown_until =
+					Instant::now() + Duration::from_millis(50);
+			}
+
+			let Err(rejection) = throttle.acquire(&target, Duration::from_millis(200)).await else {
+				panic!("configured wait limit should reject");
+			};
+			let started = Instant::now();
+			let recovery = throttle
+				.acquire_for_recovery(
+					&target,
+					Duration::from_millis(200),
+					rejection.shadow_decision,
+				)
+				.await
+				.unwrap();
+			assert!(started.elapsed() >= Duration::from_millis(40));
+			drop(recovery);
+
+			let states = throttle.states.lock().await;
+			assert_eq!(
+				states["media.example"]
+					.proactive_shadow
+					.as_ref()
+					.unwrap()
+					.sample_count,
+				2
+			);
+		});
+	}
+
+	#[test]
+	fn host_throttle_deadline_fallback_respects_cooldown() {
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_time()
+			.build()
+			.unwrap();
+		runtime.block_on(async {
+			let mut config = throttle_config("media.example");
+			config.max_wait_ms = 1;
+			let throttle = Arc::new(HostThrottle::new(&config).unwrap());
+			let target = reqwest::Url::parse("https://media.example/image.webp").unwrap();
+			let permit = throttle
+				.acquire(&target, Duration::from_millis(100))
+				.await
+				.unwrap();
+			throttle
+				.observe_response(
+					&target,
+					reqwest::StatusCode::TOO_MANY_REQUESTS,
+					&reqwest::header::HeaderMap::new(),
+					false,
+				)
+				.await;
+			drop(permit);
+
+			let Err(rejection) = throttle.acquire(&target, Duration::from_millis(10)).await else {
+				panic!("normal throttle acquisition should time out");
+			};
+			let fallback = throttle
+				.acquire_for_deadline_fallback(
+					&target,
+					Duration::from_millis(50),
+					rejection.shadow_decision,
+				)
+				.await;
+			assert!(fallback.is_err());
+		});
+	}
+
+	#[test]
+	fn host_throttle_deadline_fallback_uses_safe_learned_rate_when_mature() {
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_time()
+			.build()
+			.unwrap();
+		runtime.block_on(async {
+			let throttle = HostThrottle::new(&throttle_config("media.example")).unwrap();
+			let target = reqwest::Url::parse("https://media.example/image.webp").unwrap();
+			throttle
+				.acquire(&target, Duration::from_millis(100))
+				.await
+				.unwrap();
+			let mut states = throttle.states.lock().await;
+			let state = states.get_mut("media.example").unwrap();
+			state.rate_per_second = 4.0;
+			let shadow = state.proactive_shadow.as_mut().unwrap();
+			shadow.rate_per_second = 0.5;
+			shadow.qualified_sample_count = PROACTIVE_SHADOW_FALLBACK_MIN_QUALIFIED_SAMPLES - 1;
+			assert_eq!(throttle.deadline_fallback_rate(state), 4.0);
+			state
+				.proactive_shadow
+				.as_mut()
+				.unwrap()
+				.qualified_sample_count = PROACTIVE_SHADOW_FALLBACK_MIN_QUALIFIED_SAMPLES;
+			assert_eq!(throttle.deadline_fallback_rate(state), 4.0);
+			state.proactive_shadow.as_mut().unwrap().rate_limit_episodes = 1;
+			assert_eq!(throttle.deadline_fallback_rate(state), 0.5);
+		});
+	}
+
+	#[test]
+	fn host_throttle_deadline_fallback_has_bounded_concurrency() {
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_time()
+			.build()
+			.unwrap();
+		runtime.block_on(async {
+			let throttle = Arc::new(HostThrottle::new(&throttle_config("media.example")).unwrap());
+			let target = reqwest::Url::parse("https://media.example/image.webp").unwrap();
+			let fallback = throttle
+				.acquire_for_deadline_fallback(&target, Duration::from_millis(50), None)
+				.await
+				.unwrap();
+			let second = throttle.clone();
+			let second_target = target.clone();
+			let blocked = tokio::spawn(async move {
+				second
+					.acquire_for_deadline_fallback(&second_target, Duration::from_millis(5), None)
+					.await
+			});
+			assert!(blocked.await.unwrap().is_err());
+			drop(fallback);
+		});
+	}
+
+	#[test]
+	fn wait_timeout_fails_open_only_when_enabled() {
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_time()
+			.build()
+			.unwrap();
+		runtime.block_on(async {
+			let target = reqwest::Url::parse("https://reactive.example/image.webp").unwrap();
+			let timed_out = || -> Result<HostThrottlePermit, HostThrottleRejection> {
+				Err(HostThrottleRejection {
+					waited: Duration::from_secs(20),
+					retry_after: Duration::from_secs(1),
+					shadow_decision: None,
+				})
+			};
+			let contexts = [
+				DeadlineFallbackContext::Initial,
+				DeadlineFallbackContext::Upstream429Retry,
+				DeadlineFallbackContext::ConnectRetry,
+			];
+
+			// Disabled: every path still answers 503 and counts the timeout.
+			let throttle = HostThrottle::new(&throttle_config("media.example")).unwrap();
+			let stats = GlobalStats::new();
+			for context in contexts {
+				assert!(
+					!record_deadline_fallback(
+						&throttle,
+						&target,
+						"other",
+						&stats,
+						context,
+						&timed_out(),
+						false
+					)
+					.await
+				);
+			}
+			assert_eq!(
+				stats.throttle_initial_wait_timeouts.load(Ordering::Relaxed),
+				1
+			);
+			assert_eq!(
+				stats
+					.throttle_429_retry_wait_timeouts
+					.load(Ordering::Relaxed),
+				1
+			);
+			assert_eq!(
+				stats
+					.throttle_connect_retry_wait_timeouts
+					.load(Ordering::Relaxed),
+				1
+			);
+			assert_eq!(stats.throttle_wait_fail_open.load(Ordering::Relaxed), 0);
+
+			// Enabled: every path sends instead, and the send is counted on the host.
+			let mut config = throttle_config("media.example");
+			config.fail_open_on_wait_timeout = true;
+			let throttle = HostThrottle::new(&config).unwrap();
+			let stats = GlobalStats::new();
+			for context in contexts {
+				assert!(
+					record_deadline_fallback(
+						&throttle,
+						&target,
+						"other",
+						&stats,
+						context,
+						&timed_out(),
+						false
+					)
+					.await
+				);
+			}
+			assert_eq!(stats.throttle_wait_fail_open.load(Ordering::Relaxed), 3);
+			assert_eq!(
+				stats
+					.throttle_deadline_fallback_attempts
+					.load(Ordering::Relaxed),
+				3
+			);
+			assert_eq!(
+				stats.throttle_initial_wait_timeouts.load(Ordering::Relaxed),
+				0
+			);
+			// An acquired slot is not a timeout and does not fail open.
+			let acquired: Result<HostThrottlePermit, HostThrottleRejection> =
+				Ok(HostThrottlePermit {
+					waited: Duration::ZERO,
+					throttled: true,
+					shadow_decision: None,
+					prefer_stale: false,
+					_gate: None,
+					_deadline_slot: None,
+				});
+			assert!(
+				!record_deadline_fallback(
+					&throttle,
+					&target,
+					"other",
+					&stats,
+					DeadlineFallbackContext::Initial,
+					&acquired,
+					false
+				)
+				.await
+			);
+			// A request that was already sent once this way answers 503 instead.
+			assert!(
+				!record_deadline_fallback(
+					&throttle,
+					&target,
+					"other",
+					&stats,
+					DeadlineFallbackContext::Upstream429Retry,
+					&timed_out(),
+					true
+				)
+				.await
+			);
+			assert_eq!(stats.throttle_wait_fail_open.load(Ordering::Relaxed), 3);
+			assert_eq!(
+				stats
+					.throttle_429_retry_wait_timeouts
+					.load(Ordering::Relaxed),
+				1
+			);
+
+			// During a cooldown every path answers 503; once it is over, sending resumes.
+			let set_cooldown = |until: Instant| {
+				let throttle = &throttle;
+				async move {
+					throttle
+						.states
+						.lock()
+						.await
+						.get_mut("reactive.example")
+						.unwrap()
+						.cooldown_until = until;
+				}
+			};
+			set_cooldown(Instant::now() + Duration::from_secs(5)).await;
+			for context in contexts {
+				assert!(
+					!record_deadline_fallback(
+						&throttle,
+						&target,
+						"other",
+						&stats,
+						context,
+						&timed_out(),
+						false
+					)
+					.await
+				);
+			}
+			assert_eq!(stats.throttle_wait_fail_open.load(Ordering::Relaxed), 3);
+			assert_eq!(
+				stats.throttle_initial_wait_timeouts.load(Ordering::Relaxed),
+				1
+			);
+			set_cooldown(Instant::now()).await;
+			assert!(
+				record_deadline_fallback(
+					&throttle,
+					&target,
+					"other",
+					&stats,
+					DeadlineFallbackContext::Initial,
+					&timed_out(),
+					false
+				)
+				.await
+			);
+
+			throttle
+				.record_fail_open_response(&target, reqwest::StatusCode::OK)
+				.await;
+			throttle
+				.record_fail_open_response(&target, reqwest::StatusCode::TOO_MANY_REQUESTS)
+				.await;
+			let states = throttle.states.lock().await;
+			let window = &states["reactive.example"].window;
+			assert_eq!(window.fail_open_sends, 4);
+			assert_eq!(window.sends, 4);
+			assert_eq!(window.fail_open_2xx, 1);
+			assert_eq!(window.fail_open_429, 1);
+		});
+	}
+
+	#[test]
+	fn host_throttle_fetches_image_after_cooldown() {
+		use std::io::Read as _;
+
+		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let address = listener.local_addr().unwrap();
+		let server = std::thread::spawn(move || {
+			for status in [429, 200] {
+				let (mut stream, _) = listener.accept().unwrap();
+				let mut request = [0_u8; 1024];
+				let _ = stream.read(&mut request).unwrap();
+				let response = if status == 429 {
+					"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+				} else {
+					"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 5\r\nConnection: close\r\n\r\nimage"
+				};
+				stream.write_all(response.as_bytes()).unwrap();
+			}
+		});
+
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_all()
+			.build()
+			.unwrap();
+		runtime.block_on(async {
+			let throttle = HostThrottle::with_limits(1.0, 2, Duration::from_secs(2), 16, 8);
+			let target = reqwest::Url::parse(&format!("http://{address}/image.png")).unwrap();
+			let client = reqwest::Client::new();
+
+			let first_permit = throttle
+				.acquire(&target, Duration::from_secs(2))
+				.await
+				.unwrap();
+			let first = client.get(target.clone()).send().await.unwrap();
+			assert_eq!(first.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+			throttle
+				.observe_response(&target, first.status(), first.headers(), false)
+				.await;
+			drop(first_permit);
+
+			let started = Instant::now();
+			let second_permit = throttle
+				.acquire(&target, Duration::from_secs(2))
+				.await
+				.unwrap();
+			assert!(started.elapsed() >= Duration::from_millis(900));
+			let second = client.get(target.clone()).send().await.unwrap();
+			assert_eq!(second.status(), reqwest::StatusCode::OK);
+			throttle
+				.observe_response(&target, second.status(), second.headers(), true)
+				.await;
+			assert_eq!(second.bytes().await.unwrap().as_ref(), b"image");
+			drop(second_permit);
+		});
+		server.join().unwrap();
+	}
+
+	#[test]
+	fn host_throttle_config_defaults_for_existing_config() {
+		let mut value = serde_json::to_value(base_config()).unwrap();
+		value.as_object_mut().unwrap().remove("host_throttle");
+		let config: ConfigFile = serde_json::from_value(value).unwrap();
+		assert!(config.host_throttle.is_none());
+	}
+
+	#[test]
+	fn proactive_hosts_default_for_existing_host_throttle_config() {
+		let config: HostThrottleConfig = serde_json::from_value(serde_json::json!({
+			"requests_per_second": 8.0,
+			"burst": 16,
+			"max_wait_ms": 15000,
+			"max_hosts": 4096,
+			"queue_capacity": 256,
+			"observation_hosts": [],
+			"observation_interval_ms": 10000
+		}))
+		.unwrap();
+		assert!(config.proactive_hosts.is_empty());
+		assert!(HostThrottle::new(&config).is_ok());
+	}
+
+	#[test]
+	fn proactive_wait_only_waits_and_fails_open_on_reject() {
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_time()
+			.build()
+			.unwrap();
+		runtime.block_on(async {
+			let mut config = throttle_config("media.example");
+			config.queue_capacity = 1;
+			let proactive = config.proactive_hosts.get_mut("media.example").unwrap();
+			proactive.initial_requests_per_second = 8.0;
+			proactive.initial_estimated_limit = Some(8.0);
+			proactive.max_requests_per_second = 8.0;
+			let throttle = HostThrottle::new(&config).unwrap();
+			let target = reqwest::Url::parse("https://media.example/image.webp").unwrap();
+			let first = throttle
+				.acquire(&target, Duration::from_secs(2))
+				.await
+				.unwrap();
+			assert_eq!(first.shadow_decision, Some(ProactiveShadowDecision::Pass));
+			{
+				let mut states = throttle.states.lock().await;
+				let shadow = states
+					.get_mut("media.example")
+					.unwrap()
+					.proactive_shadow
+					.as_mut()
+					.unwrap();
+				shadow.tokens = 0.0;
+				shadow.last_refill = Instant::now();
+			}
+			let started = Instant::now();
+			let waited = throttle
+				.acquire(&target, Duration::from_secs(2))
+				.await
+				.unwrap();
+			assert_eq!(waited.shadow_decision, Some(ProactiveShadowDecision::Wait));
+			assert!(started.elapsed() >= Duration::from_millis(100));
+			assert!(waited.waited >= Duration::from_millis(100));
+			assert!(waited.throttled);
+			throttle
+				.observe_response_with_shadow(
+					&target,
+					reqwest::StatusCode::OK,
+					&reqwest::header::HeaderMap::new(),
+					waited.throttled,
+					waited.shadow_decision,
+				)
+				.await;
+			{
+				let mut states = throttle.states.lock().await;
+				let shadow = states
+					.get_mut("media.example")
+					.unwrap()
+					.proactive_shadow
+					.as_mut()
+					.unwrap();
+				shadow.tokens = -100.0;
+				shadow.last_refill = Instant::now();
+			}
+			let started = Instant::now();
+			let rejected = throttle
+				.acquire(&target, Duration::from_secs(2))
+				.await
+				.unwrap();
+			assert_eq!(
+				rejected.shadow_decision,
+				Some(ProactiveShadowDecision::Reject)
+			);
+			assert!(started.elapsed() < Duration::from_millis(100));
+			assert!(rejected.waited.is_zero());
+			assert!(!rejected.throttled);
+			throttle
+				.observe_response_with_shadow(
+					&target,
+					reqwest::StatusCode::OK,
+					&reqwest::header::HeaderMap::new(),
+					rejected.throttled,
+					rejected.shadow_decision,
+				)
+				.await;
+			let states = throttle.states.lock().await;
+			let state = &states["media.example"];
+			assert_eq!(state.window.sends, 3);
+			assert_eq!(state.window.throttled, 1);
+			assert_eq!(state.window.shadow_passed, 1);
+			assert_eq!(state.window.shadow_waited, 1);
+			assert_eq!(state.window.shadow_rejected, 1);
+			assert_eq!(state.window.shadow_rejected_2xx, 1);
+			drop(states);
+			{
+				let mut states = throttle.states.lock().await;
+				let shadow = states
+					.get_mut("media.example")
+					.unwrap()
+					.proactive_shadow
+					.as_mut()
+					.unwrap();
+				shadow.tokens = 0.0;
+				shadow.last_refill = Instant::now();
+			}
+			let started = Instant::now();
+			let deadline_fallback = throttle
+				.acquire(&target, Duration::from_millis(20))
+				.await
+				.unwrap();
+			assert_eq!(
+				deadline_fallback.shadow_decision,
+				Some(ProactiveShadowDecision::Reject)
+			);
+			assert!(started.elapsed() < Duration::from_millis(100));
+			assert!(!deadline_fallback.throttled);
+		});
+	}
+
+	#[test]
+	fn recovery_end_paces_queued_requests_and_fails_open() {
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_time()
+			.build()
+			.unwrap();
+		runtime.block_on(async {
+			let mut config = throttle_config("media.example");
+			config.queue_capacity = 8;
+			config.max_wait_ms = 2_000;
+			config.recovery_drain_rate_per_second = -1.0;
+			assert!(HostThrottle::new(&config).is_err());
+			config.recovery_drain_rate_per_second = 10.0;
+			config.recovery_drain_burst = 0;
+			assert!(HostThrottle::new(&config).is_err());
+			config.recovery_drain_burst = 1;
+			let throttle = HostThrottle::new(&config).unwrap();
+			let target = reqwest::Url::parse("https://reactive.example/image.webp").unwrap();
+			let budget = Duration::from_secs(2);
+			throttle.acquire(&target, budget).await.unwrap();
+
+			// Recovery ends while requests are still queued: draining starts.
+			let held_slots = {
+				let mut states = throttle.states.lock().await;
+				let state = states.get_mut("reactive.example").unwrap();
+				state.recovering = true;
+				state.queue_slots.clone().try_acquire_many_owned(3).unwrap()
+			};
+			for _ in 0..HOST_THROTTLE_RECOVERY_SUCCESSES {
+				throttle
+					.observe_response(
+						&target,
+						reqwest::StatusCode::OK,
+						&reqwest::header::HeaderMap::new(),
+						true,
+					)
+					.await;
+			}
+			assert!(throttle.states.lock().await["reactive.example"].draining);
+
+			// The burst token goes out at once; the next request waits for the drain pace.
+			let first = throttle.acquire(&target, budget).await.unwrap();
+			assert!(first.throttled);
+			let started = Instant::now();
+			throttle.acquire(&target, budget).await.unwrap();
+			assert!(started.elapsed() >= Duration::from_millis(80));
+
+			// A pace slower than the remaining budget sends instead of rejecting.
+			{
+				let mut states = throttle.states.lock().await;
+				let state = states.get_mut("reactive.example").unwrap();
+				state.drain_tokens = -100.0;
+			}
+			let started = Instant::now();
+			assert!(throttle
+				.acquire(&target, Duration::from_millis(200))
+				.await
+				.is_ok());
+			assert!(started.elapsed() < Duration::from_millis(100));
+			{
+				let states = throttle.states.lock().await;
+				let window = &states["reactive.example"].window;
+				assert_eq!(window.drain_waited, 2);
+				assert_eq!(window.drain_fail_open, 1);
+				assert_eq!(window.rejected, 0);
+			}
+
+			// Draining ends once the queue is empty.
+			drop(held_slots);
+			throttle.acquire(&target, budget).await.unwrap();
+			assert!(!throttle.states.lock().await["reactive.example"].draining);
+		});
+	}
+
+	#[test]
+	fn reactive_cooldown_prefers_stale_for_any_host() {
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_time()
+			.build()
+			.unwrap();
+		runtime.block_on(async {
+			let throttle = HostThrottle::new(&throttle_config("media.example")).unwrap();
+			let target = reqwest::Url::parse("https://reactive.example/image.webp").unwrap();
+			let budget = Duration::from_secs(1);
+			throttle
+				.observe_response_with_shadow(
+					&target,
+					reqwest::StatusCode::TOO_MANY_REQUESTS,
+					&reqwest::header::HeaderMap::new(),
+					false,
+					None,
+				)
+				.await;
+
+			let started = Instant::now();
+			let stale = throttle
+				.acquire_preferring_stale(&target, budget, true)
+				.await
+				.unwrap();
+			assert!(stale.prefer_stale);
+			assert!(started.elapsed() < Duration::from_millis(50));
+
+			// Without stale the request still waits for the cooldown, which exceeds the budget.
+			assert!(throttle
+				.acquire_preferring_stale(&target, budget, false)
+				.await
+				.is_err());
+
+			let states = throttle.states.lock().await;
+			let window = &states["reactive.example"].window;
+			assert_eq!(window.stale_instead_of_cooldown, 1);
+			assert_eq!(window.sends, 0);
+		});
+	}
+
+	#[test]
+	fn proactive_wait_only_prefers_stale_for_wait_and_reject() {
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_time()
+			.build()
+			.unwrap();
+		runtime.block_on(async {
+			let mut config = throttle_config("media.example");
+			let proactive = config.proactive_hosts.get_mut("media.example").unwrap();
+			proactive.initial_requests_per_second = 8.0;
+			proactive.initial_estimated_limit = Some(8.0);
+			proactive.max_requests_per_second = 8.0;
+			let throttle = HostThrottle::new(&config).unwrap();
+			let target = reqwest::Url::parse("https://media.example/image.webp").unwrap();
+			let budget = Duration::from_secs(2);
+			let passed = throttle
+				.acquire_preferring_stale(&target, budget, true)
+				.await
+				.unwrap();
+			assert_eq!(passed.shadow_decision, Some(ProactiveShadowDecision::Pass));
+			assert!(!passed.prefer_stale);
+			let throttle_ref = &throttle;
+			let set_tokens = |tokens: f64| async move {
+				let mut states = throttle_ref.states.lock().await;
+				let shadow = states
+					.get_mut("media.example")
+					.unwrap()
+					.proactive_shadow
+					.as_mut()
+					.unwrap();
+				shadow.tokens = tokens;
+				shadow.last_refill = Instant::now();
+			};
+			set_tokens(0.0).await;
+			let started = Instant::now();
+			let waited = throttle
+				.acquire_preferring_stale(&target, budget, true)
+				.await
+				.unwrap();
+			assert_eq!(waited.shadow_decision, Some(ProactiveShadowDecision::Wait));
+			assert!(waited.prefer_stale);
+			assert!(started.elapsed() < Duration::from_millis(50));
+			{
+				let states = throttle.states.lock().await;
+				let tokens = states["media.example"]
+					.proactive_shadow
+					.as_ref()
+					.unwrap()
+					.tokens;
+				assert!(
+					(tokens - 0.0).abs() < 0.1,
+					"wait token must be refunded: {tokens}"
+				);
+			}
+			set_tokens(-100.0).await;
+			let rejected = throttle
+				.acquire_preferring_stale(&target, budget, true)
+				.await
+				.unwrap();
+			assert_eq!(
+				rejected.shadow_decision,
+				Some(ProactiveShadowDecision::Reject)
+			);
+			assert!(rejected.prefer_stale);
+			let fallback = throttle
+				.acquire_for_recovery(&target, budget, rejected.shadow_decision)
+				.await
+				.unwrap();
+			assert!(!fallback.prefer_stale);
+			{
+				let states = throttle.states.lock().await;
+				let window = &states["media.example"].window;
+				assert_eq!(window.sends, 2);
+				assert_eq!(window.stale_instead_of_wait, 1);
+				assert_eq!(window.stale_instead_of_reject, 1);
+			}
+		});
+	}
+
+	#[test]
+	fn proactive_host_config_ignores_removed_mode_key() {
+		// Deployed configs may still carry the removed `mode` key.
+		let mut value = serde_json::to_value(proactive_host_config()).unwrap();
+		value
+			.as_object_mut()
+			.unwrap()
+			.insert("mode".to_owned(), serde_json::json!("wait_only"));
+		assert!(serde_json::from_value::<ProactiveHostConfig>(value).is_ok());
+	}
+
+	#[test]
+	fn operational_config_enables_proactive_shadow_host() {
+		let config: ConfigFile =
+			serde_json::from_str(include_str!("../config.media-proxy.jiskey.dev.json")).unwrap();
+		let throttle = HostThrottle::new(config.host_throttle.as_ref().unwrap()).unwrap();
+		assert!(throttle.fail_open_on_wait_timeout);
+		let proactive = throttle
+			.proactive_hosts
+			.get("media.misskeyusercontent.com")
+			.unwrap();
+		assert_eq!(proactive.initial_requests_per_second, 0.5642550371870102);
+		assert_eq!(proactive.initial_estimated_limit, Some(0.5642550371870102));
+		assert_eq!(proactive.min_requests_per_second, 0.5);
+		assert_eq!(proactive.max_requests_per_second, 8.0);
+		assert_eq!(proactive.burst, 1);
+		assert_eq!(proactive.target_reject_ratio, 0.01);
+	}
+
 	fn test_dns_cache(timeout: Duration) -> DnsCache {
 		DnsCache::new(Duration::from_secs(60), Duration::from_secs(1), timeout, 16)
 	}
@@ -4290,6 +11186,9 @@ mod network_policy_tests {
 			cache_max_bytes: default_cache_max_bytes(),
 			cache_entry_max_bytes: default_cache_entry_max_bytes(),
 			cache_ttl_secs: default_cache_ttl_secs(),
+			negative_cache_404_ttl_secs: default_negative_cache_404_ttl_secs(),
+			negative_cache_410_ttl_secs: default_negative_cache_410_ttl_secs(),
+			negative_cache_max_entries: default_negative_cache_max_entries(),
 			passthrough_max_bytes: default_passthrough_max_bytes(),
 			dns_negative_ttl_secs: default_dns_negative_ttl_secs(),
 			dns_timeout_ms: default_dns_timeout_ms(),
@@ -4301,7 +11200,15 @@ mod network_policy_tests {
 			inflight_buffer_budget_bytes: default_inflight_buffer_budget(),
 			connect_timeout_ms: default_connect_timeout_ms(),
 			fetch_retry_delay_ms: default_fetch_retry_delay_ms(),
+			host_throttle: None,
+			connect_breaker: None,
 			cache_stale_max_secs: default_cache_stale_max_secs(),
+			enable_source_cache: false,
+			source_cache_path: default_source_cache_path(),
+			source_cache_capacity_bytes: default_source_cache_capacity_bytes(),
+			source_cache_entry_max_bytes: default_source_cache_entry_max_bytes(),
+			source_cache_ttl_secs: default_source_cache_ttl_secs(),
+			source_cache_stale_secs: default_source_cache_stale_secs(),
 			otlp_metrics_endpoint: None,
 			otlp_export_interval_ms: default_otlp_export_interval_ms(),
 			otlp_service_name: default_otlp_service_name(),
@@ -4328,6 +11235,25 @@ mod network_policy_tests {
 		assert_eq!(config.otlp_metrics_endpoint, None);
 		assert_eq!(config.otlp_export_interval_ms, 5000);
 		assert_eq!(config.otlp_service_name, "media-proxy-rs");
+	}
+	#[test]
+	fn source_cache_defaults_for_existing_config() {
+		let mut value = serde_json::to_value(base_config()).unwrap();
+		let object = value.as_object_mut().unwrap();
+		object.remove("enable_source_cache");
+		object.remove("source_cache_path");
+		object.remove("source_cache_capacity_bytes");
+		object.remove("source_cache_entry_max_bytes");
+		object.remove("source_cache_ttl_secs");
+		object.remove("source_cache_stale_secs");
+
+		let config: ConfigFile = serde_json::from_value(value).unwrap();
+		assert!(!config.enable_source_cache);
+		assert_eq!(config.source_cache_path, "/var/cache/media-proxy/source");
+		assert_eq!(config.source_cache_capacity_bytes, 25 * 1024 * 1024 * 1024);
+		assert_eq!(config.source_cache_entry_max_bytes, 32 * 1024 * 1024);
+		assert_eq!(config.source_cache_ttl_secs, 12 * 60 * 60);
+		assert_eq!(config.source_cache_stale_secs, 24 * 60 * 60);
 	}
 	#[test]
 	fn unavailable_otlp_collector_does_not_block_initialization() {
@@ -4357,12 +11283,8 @@ mod network_policy_tests {
 		let cache = test_dns_cache(Duration::from_millis(20));
 		cache.retry_attempts.fetch_add(2, Ordering::Relaxed);
 		cache.retry_saved.fetch_add(1, Ordering::Relaxed);
-		cache.retry_attempts_total.fetch_add(2, Ordering::Relaxed);
-		cache.retry_saved_total.fetch_add(1, Ordering::Relaxed);
-		assert_eq!(cache.cumulative_retries(), (2, 1));
 		assert_eq!(cache.swap_reset_retries(), (2, 1));
 		assert_eq!(cache.swap_reset_retries(), (0, 0));
-		assert_eq!(cache.cumulative_retries(), (2, 1));
 	}
 	#[test]
 	fn parse_valid_config() {
@@ -4483,6 +11405,7 @@ mod network_policy_tests {
 #[cfg(test)]
 mod cache_tests {
 	use super::cache::*;
+	use super::{select_stale_rescue, source_cache, StaleRescue};
 	use std::sync::Arc;
 	use std::time::Duration;
 
@@ -4522,6 +11445,32 @@ mod cache_tests {
 		let hit = cache.get(&key);
 		assert!(hit.is_some());
 		assert_eq!(hit.unwrap().body, vec![1, 2, 3]);
+	}
+	#[test]
+	fn transformed_stale_takes_priority_without_consuming_source_stale() {
+		let cache = ResponseCache::new(CacheConfig {
+			enabled: true,
+			max_bytes: 1024 * 1024,
+			entry_max_bytes: 512 * 1024,
+			ttl: Duration::ZERO,
+			stale_max: Duration::from_secs(60),
+		});
+		let key = test_key();
+		cache.put(
+			key.clone(),
+			CacheEntry::new(200, Some("image/webp".to_owned()), None, None, vec![1]),
+		);
+		let mut source_stale = Some(source_cache::SourceEntry::new(
+			200,
+			Some("image/png".to_owned()),
+			None,
+			vec![2],
+		));
+
+		let rescue = select_stale_rescue(&cache, &key, &mut source_stale);
+
+		assert!(matches!(rescue, Some(StaleRescue::Transformed(entry)) if entry.body == vec![1]));
+		assert!(source_stale.is_some());
 	}
 	#[test]
 	fn cache_miss_when_disabled() {
@@ -4583,11 +11532,18 @@ mod cache_tests {
 		);
 		// key1 は追い出されているはず
 		assert!(cache.get(&key1).is_none());
+		assert!(cache.was_capacity_evicted(&key1));
+		assert!(!cache.was_capacity_evicted(&key2));
 		assert!(cache.get(&key2).is_some());
 		assert_eq!(cache.cumulative_evictions(), (1, 0));
 		assert_eq!(cache.swap_reset_evictions(), (1, 0));
 		assert_eq!(cache.swap_reset_evictions(), (0, 0));
 		assert_eq!(cache.cumulative_evictions(), (1, 0));
+		cache.put(
+			key1.clone(),
+			CacheEntry::new(200, None, None, None, vec![0; 300]),
+		);
+		assert!(!cache.was_capacity_evicted(&key1));
 	}
 	#[test]
 	fn singleflight_count_tracks_active_guards() {
