@@ -172,9 +172,9 @@ source cacheは要求元URLをキーに200レスポンスの本文を保存し�
 
 `observation_hosts`にホスト名を指定すると、`observation_interval_ms`（既定10000ms）ごとに`host_throttle_window`ログを出力します。ログにはホスト別の上流送信数、2xx・429・その他応答数、制御下通過数、拒否数、合計待機時間、現在・最大キュー深度、現在レート、トークン数、クールダウン残時間、回復状態が含まれます。通信・応答・待機・拒否がなくキューも空の観測窓は出力しません。空配列の場合は出力しません。
 
-`proactive_hosts`には予防制御を行うホストと設定をマップ形式で指定します。キーはscheme・path・portを含まないホスト名で、大文字小文字を区別せず完全一致します。ワイルドカードや暗黙のサブドメイン一致は行いません。対象ホストは`observation_hosts`にも自動追加されます。`mode=shadow`は仮想Token Bucketの判定だけを記録します。`mode=wait_only`は仮想Wait判定だけ実際に待機させます。予測待機がリクエスト期限または`max_wait_ms`を超える場合は仮想Rejectとして扱い、予防制御では待たせず送信します。その他の仮想Reject判定もfail-openで送信し、予防制御によってリクエストを拒否しません。待機後も既存のリアクティブ429制御が適用されます。
+`proactive_hosts`には予防制御を行うホストと設定をマップ形式で指定します。キーはscheme・path・portを含まないホスト名で、大文字小文字を区別せず完全一致します。ワイルドカードや暗黙のサブドメイン一致は行いません。対象ホストは`observation_hosts`にも自動追加されます。学習したレートとburstによる仮想Token Bucketで要求をPass・Wait・Rejectに判定し、Wait判定だけ実際に待機させます。予測待機がリクエスト期限または`max_wait_ms`を超える場合は仮想Rejectとして扱い、予防制御では待たせず送信します。その他の仮想Reject判定もfail-openで送信し、予防制御によってリクエストを拒否しません。待機後も既存のリアクティブ429制御が適用されます。
 
-`mode=wait_only`で仮想Wait・Reject判定となったとき、変換後キャッシュまたはsource cacheにstaleがあれば、待機・上流送信を行わずstaleを返します。Wait判定で予約した仮想トークンは返却します。staleで応答したリクエストはエラーとして集計しません。Rangeリクエストは対象外で、判定後にstaleが失われていた場合は従来どおり送信します。`host_throttle_window`の`stale_instead_of_wait`・`stale_instead_of_reject`は、判定別にstaleで代替した件数です。これらは流量制御メトリクスの`passed`・`waited`・`rejected`には含めません。
+仮想Wait・Reject判定となったとき、変換後キャッシュまたはsource cacheにstaleがあれば、待機・上流送信を行わずstaleを返します。Wait判定で予約した仮想トークンは返却します。staleで応答したリクエストはエラーとして集計しません。Rangeリクエストは対象外で、判定後にstaleが失われていた場合は従来どおり送信します。`host_throttle_window`の`stale_instead_of_wait`・`stale_instead_of_reject`は、判定別にstaleで代替した件数です。これらは流量制御メトリクスの`passed`・`waited`・`rejected`には含めません。
 
 上流429を受けたホストのクールダウン・回復中は、予防制御の対象かどうかにかかわらず、staleがあれば待機・上流送信を行わずstaleを返します。staleがなければ従来どおり回復キューで待機します。`host_throttle_window`の`stale_instead_of_cooldown`は、この理由でstaleを返した件数です。
 
@@ -194,8 +194,7 @@ source cacheは要求元URLをキーに200レスポンスの本文を保存し�
     "decrease_factor": 0.7,
     "increase_step": 0.1,
     "increase_interval_secs": 60,
-    "quiet_period_secs": 120,
-    "mode": "shadow"
+    "quiet_period_secs": 120
   }
 }
 ```

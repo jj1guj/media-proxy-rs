@@ -75,8 +75,7 @@
           "max_ratio": 0.05,
           "consecutive_threshold": 3,
           "pause_secs": 300
-        },
-        "mode": "wait_only"
+        }
       }
     }
   },

@@ -89,13 +89,6 @@ fn default_proactive_burst_decrease_observation_secs() -> u64 {
 	1_800
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum ProactiveThrottleMode {
-	Shadow,
-	WaitOnly,
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 struct Wait429Config {
@@ -229,7 +222,6 @@ struct ProactiveHostConfig {
 	rate_probe_min_samples: u64,
 	#[serde(default)]
 	wait_429: Wait429Config,
-	mode: ProactiveThrottleMode,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -591,7 +583,6 @@ struct HostThrottleObservation {
 	cooldown_remaining_ms: u64,
 	recovering: bool,
 	shadow_enabled: bool,
-	proactive_wait_only: bool,
 	shadow_passed: u64,
 	shadow_passed_2xx: u64,
 	shadow_waited: u64,
@@ -1546,17 +1537,10 @@ impl HostThrottle {
 
 	fn observe_proactive_shadow_request(
 		state: &mut HostThrottleState,
-		config: &ProactiveHostConfig,
 		now: Instant,
 		max_wait: Duration,
 		queue_capacity: usize,
 	) -> Option<ProactiveShadowDecision> {
-		if !matches!(
-			config.mode,
-			ProactiveThrottleMode::Shadow | ProactiveThrottleMode::WaitOnly
-		) {
-			return None;
-		}
 		let (Some(shadow), window) = (&mut state.proactive_shadow, &mut state.window) else {
 			return None;
 		};
@@ -1608,11 +1592,7 @@ impl HostThrottle {
 		incident_cooldown: Duration,
 		decision: Option<ProactiveShadowDecision>,
 	) {
-		if !matches!(
-			config.mode,
-			ProactiveThrottleMode::Shadow | ProactiveThrottleMode::WaitOnly
-		) || decision.is_none()
-		{
+		if decision.is_none() {
 			return;
 		}
 		let (responses, rate_limited) = match decision {
@@ -1749,10 +1729,6 @@ impl HostThrottle {
 				continue;
 			}
 			let shadow = state.proactive_shadow.as_ref();
-			let proactive_wait_only = self
-				.proactive_hosts
-				.get(host)
-				.is_some_and(|config| config.mode == ProactiveThrottleMode::WaitOnly);
 			observations.push(HostThrottleObservation {
 				host: host.clone(),
 				sends: window.sends,
@@ -1772,7 +1748,6 @@ impl HostThrottle {
 					.as_millis() as u64,
 				recovering: state.recovering,
 				shadow_enabled: shadow.is_some(),
-				proactive_wait_only,
 				shadow_passed: window.shadow_passed,
 				shadow_passed_2xx: window.shadow_passed_2xx,
 				shadow_waited: window.shadow_waited,
@@ -1962,21 +1937,12 @@ impl HostThrottle {
 			let shadow_wait_before = state.window.shadow_wait_ms;
 			let shadow_decision = if let Some(decision) = inherited_shadow_decision {
 				decision
-			} else if let Some(config) = &proactive_config {
-				Self::observe_proactive_shadow_request(
-					state,
-					config,
-					now,
-					max_wait,
-					self.queue_capacity,
-				)
+			} else if proactive_config.is_some() {
+				Self::observe_proactive_shadow_request(state, now, max_wait, self.queue_capacity)
 			} else {
 				None
 			};
-			let wait_only = inherited_shadow_decision.is_none()
-				&& proactive_config
-					.as_ref()
-					.is_some_and(|config| config.mode == ProactiveThrottleMode::WaitOnly);
+			let wait_only = inherited_shadow_decision.is_none() && proactive_config.is_some();
 			if wait_only && stale_available {
 				let counter = match shadow_decision {
 					Some(ProactiveShadowDecision::Wait) => {
@@ -4210,7 +4176,6 @@ fn main() {
 								cooldown_remaining_ms = observation.cooldown_remaining_ms,
 								recovering = observation.recovering,
 								proactive_shadow = observation.shadow_enabled,
-								proactive_wait_only = observation.proactive_wait_only,
 								shadow_passed = observation.shadow_passed,
 								shadow_passed_2xx = observation.shadow_passed_2xx,
 								shadow_passed_responses = observation.shadow_passed_responses,
@@ -8735,7 +8700,6 @@ mod network_policy_tests {
 			rate_probe_observation_secs: 3_600,
 			rate_probe_min_samples: 1_000,
 			wait_429: Wait429Config::default(),
-			mode: ProactiveThrottleMode::Shadow,
 		}
 	}
 
@@ -9064,7 +9028,7 @@ mod network_policy_tests {
 	}
 
 	#[test]
-	fn proactive_shadow_classifies_without_changing_real_traffic() {
+	fn proactive_classifies_only_the_configured_host() {
 		let runtime = tokio::runtime::Builder::new_current_thread()
 			.enable_time()
 			.build()
@@ -9074,13 +9038,22 @@ mod network_policy_tests {
 			let target = reqwest::Url::parse("https://media.example/image.webp").unwrap();
 			let subdomain = reqwest::Url::parse("https://sub.media.example/image.webp").unwrap();
 
-			for _ in 0..3 {
+			// The first request passes; the second has to wait and really waits.
+			let mut decisions = Vec::new();
+			for _ in 0..2 {
 				let permit = throttle
 					.acquire(&target, Duration::from_secs(2))
 					.await
 					.unwrap();
-				assert!(!permit.throttled);
+				decisions.push((permit.shadow_decision, permit.throttled));
 			}
+			assert_eq!(
+				decisions,
+				vec![
+					(Some(ProactiveShadowDecision::Pass), false),
+					(Some(ProactiveShadowDecision::Wait), true),
+				]
+			);
 			let unaffected = throttle
 				.acquire(&subdomain, Duration::from_secs(2))
 				.await
@@ -9091,10 +9064,10 @@ mod network_policy_tests {
 			assert_eq!(observations.len(), 1);
 			let observation = &observations[0];
 			assert_eq!(observation.host, "media.example");
-			assert_eq!(observation.sends, 3);
+			assert_eq!(observation.sends, 2);
 			assert_eq!(observation.shadow_passed, 1);
 			assert_eq!(observation.shadow_waited, 1);
-			assert_eq!(observation.shadow_rejected, 1);
+			assert_eq!(observation.shadow_rejected, 0);
 			assert!(observation.shadow_wait_ms >= 499);
 			assert_eq!(observation.shadow_queue_peak, 1);
 
@@ -11041,7 +11014,6 @@ mod network_policy_tests {
 			let mut config = throttle_config("media.example");
 			config.queue_capacity = 1;
 			let proactive = config.proactive_hosts.get_mut("media.example").unwrap();
-			proactive.mode = ProactiveThrottleMode::WaitOnly;
 			proactive.initial_requests_per_second = 8.0;
 			proactive.initial_estimated_limit = Some(8.0);
 			proactive.max_requests_per_second = 8.0;
@@ -11271,7 +11243,6 @@ mod network_policy_tests {
 		runtime.block_on(async {
 			let mut config = throttle_config("media.example");
 			let proactive = config.proactive_hosts.get_mut("media.example").unwrap();
-			proactive.mode = ProactiveThrottleMode::WaitOnly;
 			proactive.initial_requests_per_second = 8.0;
 			proactive.initial_estimated_limit = Some(8.0);
 			proactive.max_requests_per_second = 8.0;
@@ -11339,30 +11310,18 @@ mod network_policy_tests {
 				assert_eq!(window.stale_instead_of_wait, 1);
 				assert_eq!(window.stale_instead_of_reject, 1);
 			}
-
-			let shadow_throttle = HostThrottle::new(&throttle_config("media.example")).unwrap();
-			shadow_throttle.acquire(&target, budget).await.unwrap();
-			{
-				let mut states = shadow_throttle.states.lock().await;
-				let shadow = states
-					.get_mut("media.example")
-					.unwrap()
-					.proactive_shadow
-					.as_mut()
-					.unwrap();
-				shadow.tokens = -100.0;
-				shadow.last_refill = Instant::now();
-			}
-			let shadow_reject = shadow_throttle
-				.acquire_preferring_stale(&target, budget, true)
-				.await
-				.unwrap();
-			assert_eq!(
-				shadow_reject.shadow_decision,
-				Some(ProactiveShadowDecision::Reject)
-			);
-			assert!(!shadow_reject.prefer_stale);
 		});
+	}
+
+	#[test]
+	fn proactive_host_config_ignores_removed_mode_key() {
+		// Deployed configs may still carry the removed `mode` key.
+		let mut value = serde_json::to_value(proactive_host_config()).unwrap();
+		value
+			.as_object_mut()
+			.unwrap()
+			.insert("mode".to_owned(), serde_json::json!("wait_only"));
+		assert!(serde_json::from_value::<ProactiveHostConfig>(value).is_ok());
 	}
 
 	#[test]
@@ -11381,7 +11340,6 @@ mod network_policy_tests {
 		assert_eq!(proactive.max_requests_per_second, 8.0);
 		assert_eq!(proactive.burst, 1);
 		assert_eq!(proactive.target_reject_ratio, 0.01);
-		assert_eq!(proactive.mode, ProactiveThrottleMode::WaitOnly);
 	}
 
 	fn test_dns_cache(timeout: Duration) -> DnsCache {
