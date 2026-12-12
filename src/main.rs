@@ -4326,9 +4326,8 @@ fn main() {
 					let throttle_connect_retry_wait_timeouts = stats
 						.throttle_connect_retry_wait_timeouts
 						.swap(0, Ordering::Relaxed);
-					let throttle_wait_fail_open = stats
-						.throttle_wait_fail_open
-						.swap(0, Ordering::Relaxed);
+					let throttle_wait_fail_open =
+						stats.throttle_wait_fail_open.swap(0, Ordering::Relaxed);
 					let throttle_deadline_fallback_response_2xx = stats
 						.throttle_deadline_fallback_response_2xx
 						.swap(0, Ordering::Relaxed);
@@ -6523,7 +6522,8 @@ async fn get_file_inner(
 					.saturating_sub(send_start.elapsed().as_millis() as u64);
 				if is_connect_phase
 					&& !breaker_open
-					&& !has_range && remaining_ms > config.fetch_retry_delay_ms
+					&& !has_range
+					&& remaining_ms > config.fetch_retry_delay_ms
 				{
 					global_stats.retry_attempts.fetch_add(1, Ordering::Relaxed);
 					if let Some(metrics) = &global_stats.otlp {
@@ -7238,7 +7238,8 @@ impl SourceTransformContext {
 	async fn encode(
 		&self,
 		entry: source_cache::SourceEntry,
-	) -> Result<(axum::http::StatusCode, HeaderMap, axum::body::Body), axum::response::Response> {
+	) -> Result<(axum::http::StatusCode, HeaderMap, axum::body::Body), axum::response::Response>
+	{
 		let mut headers = self.headers.clone();
 		headers.insert("Cache-Control", "no-store".parse().unwrap());
 		headers.insert("X-Content-Type-Options", "nosniff".parse().unwrap());
@@ -7473,7 +7474,8 @@ impl RequestContext {
 		self,
 		resp: reqwest::Response,
 		is_img: bool,
-	) -> Result<(axum::http::StatusCode, HeaderMap, axum::body::Body), axum::response::Response> {
+	) -> Result<(axum::http::StatusCode, HeaderMap, axum::body::Body), axum::response::Response>
+	{
 		let status = resp.status();
 		let resp = PreDataStream::new(resp).await;
 		self.encode_stream(status, resp, is_img).await
@@ -7482,7 +7484,8 @@ impl RequestContext {
 	async fn encode_source(
 		mut self,
 		entry: source_cache::SourceEntry,
-	) -> Result<(axum::http::StatusCode, HeaderMap, axum::body::Body), axum::response::Response> {
+	) -> Result<(axum::http::StatusCode, HeaderMap, axum::body::Body), axum::response::Response>
+	{
 		self.source_cache = None;
 		self.stale_source = None;
 		drop(self.dl_permit.take());
@@ -7517,7 +7520,8 @@ impl RequestContext {
 		self,
 		entry: source_cache::SourceEntry,
 		reason: &'static str,
-	) -> Result<(axum::http::StatusCode, HeaderMap, axum::body::Body), axum::response::Response> {
+	) -> Result<(axum::http::StatusCode, HeaderMap, axum::body::Body), axum::response::Response>
+	{
 		let global_stats = self.global_stats.clone();
 		let result = Box::pin(self.encode_source(entry)).await;
 		let served = match &result {
@@ -7538,7 +7542,8 @@ impl RequestContext {
 		status: axum::http::StatusCode,
 		resp: PreDataStream,
 		mut is_img: bool,
-	) -> Result<(axum::http::StatusCode, HeaderMap, axum::body::Body), axum::response::Response> {
+	) -> Result<(axum::http::StatusCode, HeaderMap, axum::body::Body), axum::response::Response>
+	{
 		let mut is_svg = false;
 		let mut content_type = None;
 		if let Some(media) = self.headers.get("Content-Type") {
@@ -7679,7 +7684,7 @@ impl RequestContext {
 			}
 			self.cache_source();
 			drop(self.dl_permit.take()); // ダウンロード完了 → DL permit 解放
-								// CPU permit を取得してエンコード
+										 // CPU permit を取得してエンコード
 			let cpu_sem = self.encode_semaphore.clone();
 			let wait_start = Instant::now();
 			let _cpu_permit = match tokio::time::timeout(RESOURCE_WAIT_TIMEOUT, cpu_sem.acquire())
@@ -7800,9 +7805,9 @@ impl RequestContext {
 			}
 			self.cache_source();
 			drop(self.dl_permit.take()); // ダウンロード完了 → DL permit 解放
-								// --- パススルー判定 ---
-								// webp/png/jpeg/gif かつ badge/static 無 かつ寸法が目標以下かつサイズが閾値以下なら
-								// デコード・再エンコードせず元バイト列をそのまま返す。
+										 // --- パススルー判定 ---
+										 // webp/png/jpeg/gif かつ badge/static 無 かつ寸法が目標以下かつサイズが閾値以下なら
+										 // デコード・再エンコードせず元バイト列をそのまま返す。
 			if self.parms.badge.is_none() && self.parms.r#static.is_none() {
 				if let Ok(codec) = &self.codec {
 					let is_passthrough_format = matches!(
@@ -10797,7 +10802,9 @@ mod network_policy_tests {
 				1
 			);
 			assert_eq!(
-				stats.throttle_429_retry_wait_timeouts.load(Ordering::Relaxed),
+				stats
+					.throttle_429_retry_wait_timeouts
+					.load(Ordering::Relaxed),
 				1
 			);
 			assert_eq!(
@@ -10829,7 +10836,9 @@ mod network_policy_tests {
 			}
 			assert_eq!(stats.throttle_wait_fail_open.load(Ordering::Relaxed), 3);
 			assert_eq!(
-				stats.throttle_deadline_fallback_attempts.load(Ordering::Relaxed),
+				stats
+					.throttle_deadline_fallback_attempts
+					.load(Ordering::Relaxed),
 				3
 			);
 			assert_eq!(
@@ -10873,7 +10882,9 @@ mod network_policy_tests {
 			);
 			assert_eq!(stats.throttle_wait_fail_open.load(Ordering::Relaxed), 3);
 			assert_eq!(
-				stats.throttle_429_retry_wait_timeouts.load(Ordering::Relaxed),
+				stats
+					.throttle_429_retry_wait_timeouts
+					.load(Ordering::Relaxed),
 				1
 			);
 

@@ -513,7 +513,8 @@ impl RequestContext {
 						fn decode_jxr(
 							src_bytes: &[u8],
 							max_decode_pixels: u64,
-						) -> Result<Result<DynamicImage, String>, jpegxr::JXRError> {
+						) -> Result<Result<DynamicImage, String>, jpegxr::JXRError>
+						{
 							use jpegxr::{ImageDecode, PixelInfo};
 							let mut decoder =
 								ImageDecode::with_reader(std::io::Cursor::new(src_bytes))?;
@@ -1639,7 +1640,8 @@ mod tests {
 		let mut enc = webp::AnimEncoder::new(4, 4, &conf);
 		let mut ts = 0;
 		for (img, d) in imgs.iter().zip(delays) {
-			enc.add_frame(image_to_frame(img, ts as i32).unwrap()).unwrap();
+			enc.add_frame(image_to_frame(img, ts as i32).unwrap())
+				.unwrap();
 			ts += d;
 		}
 		let mut buf = enc.encode();
