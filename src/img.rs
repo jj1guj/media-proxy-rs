@@ -1234,6 +1234,13 @@ impl<'a> Job<'a> {
 			_ => img,
 		};
 		let img = resize(img, self.opts, self.cfg).ok_or_else(resize_error)?;
+		if self.opts.badge && badge_entropy(&img.to_luma8()) < 0.1 {
+			return Err(ProcessError::coded(
+				ProcessErrorKind::BadgeSkipped,
+				"badge entropy too low",
+				"BadgeSkipped",
+			));
+		}
 		let mut buf = vec![];
 		let (format, content_type, ext) = if self.opts.badge {
 			(image::ImageFormat::Png, "image/png", ".png")
@@ -1272,6 +1279,27 @@ impl<'a> Job<'a> {
 			Err(e) => Err(encode_error(e)),
 		}
 	}
+}
+
+/// badge の輝度ヒストグラムのエントロピー。ほぼ単色の画像は値が小さくなる。
+fn badge_entropy(img: &image::GrayImage) -> f32 {
+	let mut hist = [0u64; 256];
+	for p in img.pixels() {
+		hist[p.0[0] as usize] += 1;
+	}
+	let total = (img.width() as f32) * (img.height() as f32);
+	if total <= 0.0 {
+		return 0.0;
+	}
+	let mut entropy = 0.0f32;
+	for &count in &hist {
+		if count == 0 {
+			continue;
+		}
+		let p = count as f32 / total;
+		entropy -= p * p.log2();
+	}
+	entropy
 }
 
 fn encode_error(e: impl std::fmt::Debug) -> ProcessError {

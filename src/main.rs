@@ -7199,7 +7199,13 @@ impl RequestContext {
 					"X-Proxy-Error",
 					error_header_value(&error.message, error.code),
 				);
-				return (axum::http::StatusCode::BAD_GATEWAY, self.headers.clone()).into_response();
+				// ほぼ単色の badge は表示しないよう 404 を返す。
+				let status = if error.kind == media_proxy_rs::ProcessErrorKind::BadgeSkipped {
+					axum::http::StatusCode::NOT_FOUND
+				} else {
+					axum::http::StatusCode::BAD_GATEWAY
+				};
+				return (status, self.headers.clone()).into_response();
 			}
 		};
 		self.record_process_stats(&encoded.stats);

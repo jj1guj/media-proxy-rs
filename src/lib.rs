@@ -143,6 +143,8 @@ pub enum ProcessErrorKind {
 	Encode,
 	/// リサイズの失敗など、入力によらない内部エラー。
 	Internal,
+	/// badge がほぼ単色で、表示する意味が無い。
+	BadgeSkipped,
 }
 
 impl ProcessErrorKind {
@@ -153,6 +155,7 @@ impl ProcessErrorKind {
 			ProcessErrorKind::Decode => "Decode",
 			ProcessErrorKind::Encode => "Encode",
 			ProcessErrorKind::Internal => "Internal",
+			ProcessErrorKind::BadgeSkipped => "BadgeSkipped",
 		}
 	}
 }
@@ -357,6 +360,75 @@ mod tests {
 		let encoded = processor.process(src, &opts).unwrap();
 		assert!(!encoded.bytes.is_empty());
 		assert!(encoded.ext == ".webp" || encoded.ext == ".jpeg");
+	}
+
+	fn png_bytes(img: image::RgbaImage) -> Vec<u8> {
+		let mut src = vec![];
+		image::DynamicImage::ImageRgba8(img)
+			.write_to(&mut std::io::Cursor::new(&mut src), image::ImageFormat::Png)
+			.unwrap();
+		src
+	}
+
+	fn badge_options() -> ProcessOptions {
+		ProcessOptions {
+			badge: true,
+			..Default::default()
+		}
+	}
+
+	#[test]
+	fn process_badge_high_entropy() {
+		let mut img = image::RgbaImage::new(100, 100);
+		for (x, y, p) in img.enumerate_pixels_mut() {
+			*p = image::Rgba([x as u8, y as u8, 128, 255]);
+		}
+		let processor = Processor::new(ProcessorConfig::default());
+		let encoded = processor
+			.process(&png_bytes(img), &badge_options())
+			.unwrap();
+		assert_eq!(encoded.content_type, "image/png");
+		assert_eq!(encoded.ext, ".png");
+		assert!(!encoded.bytes.is_empty());
+	}
+
+	#[test]
+	fn process_badge_low_entropy_is_skipped() {
+		let img = image::RgbaImage::from_pixel(96, 96, image::Rgba([128, 128, 128, 255]));
+		let processor = Processor::new(ProcessorConfig::default());
+		let err = processor
+			.process(&png_bytes(img), &badge_options())
+			.unwrap_err();
+		assert_eq!(err.kind, ProcessErrorKind::BadgeSkipped);
+	}
+
+	#[test]
+	fn process_badge_sparse_shape_is_not_skipped() {
+		// 透明な背景に約 9% の白い四角形を置く。
+		// entropy は約 0.47 となり、sharp と同じくスキップされない。
+		let mut img = image::RgbaImage::from_pixel(100, 100, image::Rgba([0, 0, 0, 0]));
+		for x in 35..65 {
+			for y in 35..65 {
+				img.put_pixel(x, y, image::Rgba([255, 255, 255, 255]));
+			}
+		}
+		let processor = Processor::new(ProcessorConfig::default());
+		let encoded = processor
+			.process(&png_bytes(img), &badge_options())
+			.unwrap();
+		assert_eq!(encoded.content_type, "image/png");
+		// 透過情報が保持されていることも確認する
+		let decoded = image::load_from_memory_with_format(&encoded.bytes, image::ImageFormat::Png)
+			.unwrap()
+			.into_luma_alpha8();
+		assert!(
+			decoded.pixels().any(|p| p.0[1] > 0),
+			"badge should contain opaque pixels"
+		);
+		assert!(
+			decoded.pixels().any(|p| p.0[1] == 0),
+			"badge should contain transparent pixels"
+		);
 	}
 
 	#[test]
