@@ -3730,6 +3730,8 @@ fn processor_config(config: &ConfigFile) -> media_proxy_rs::ProcessorConfig {
 		jpeg_quality: config.jpeg_quality,
 		encode_avif: config.encode_avif,
 		load_system_fonts: config.load_system_fonts,
+		font_dirs: vec![std::path::PathBuf::from("asset/font/")],
+		default_font_family: None,
 	}
 }
 async fn shutdown_signal() {
@@ -3977,20 +3979,8 @@ fn main() {
 		.redirect(reqwest::redirect::Policy::none())
 		.build()
 		.unwrap();
-	let mut fontdb = resvg::usvg::fontdb::Database::new();
-	if config.load_system_fonts {
-		fontdb.load_system_fonts();
-	}
-	if std::path::Path::new("asset/font/").exists() {
-		fontdb.load_fonts_dir("asset/font/");
-	}
-	fontdb.load_font_source(resvg::usvg::fontdb::Source::Binary(Arc::new(
-		include_bytes!("../asset/font/Aileron-Light.otf"),
-	)));
-	let processor = Arc::new(media_proxy_rs::Processor::with_fontdb(
-		processor_config(&config),
-		Arc::new(fontdb),
-	));
+	let processor = Arc::new(media_proxy_rs::Processor::new(processor_config(&config)));
+	processor.preload_fonts();
 
 	// CPU保護用セマフォ: decode/encodeのspawn_blocking区間のみ保持。
 	let max_concurrent_encode = num_cpus::get().max(2);

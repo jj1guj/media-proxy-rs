@@ -61,6 +61,11 @@ pub struct ProcessorConfig {
 	pub jpeg_quality: i32,
 	pub encode_avif: bool,
 	pub load_system_fonts: bool,
+	/// 追加で読み込むフォントのディレクトリ。存在しないものは読み飛ばす。
+	pub font_dirs: Vec<std::path::PathBuf>,
+	/// SVG の font-family が見つからないときと、総称フォント名 (sans-serif など)
+	/// に使うフォント。None か DB に無い名前なら、埋め込みの Aileron を使う。
+	pub default_font_family: Option<String>,
 }
 
 impl Default for ProcessorConfig {
@@ -74,6 +79,8 @@ impl Default for ProcessorConfig {
 			jpeg_quality: 85,
 			encode_avif: false,
 			load_system_fonts: true,
+			font_dirs: Vec::new(),
+			default_font_family: None,
 		}
 	}
 }
@@ -245,10 +252,27 @@ impl Processor {
 		}
 	}
 
-	/// 呼び出し側で作ったフォント DB を使う。SVG の既定のフォントは DB の先頭のフォントにする。
+	/// 呼び出し側で作ったフォント DB を使う。総称フォント名の割り当ては呼び出し側で済ませておくこと。
 	pub fn with_fontdb(cfg: ProcessorConfig, fontdb: Arc<resvg::usvg::fontdb::Database>) -> Self {
+		let default_family = cfg
+			.default_font_family
+			.clone()
+			.filter(|name| {
+				fontdb
+					.faces()
+					.any(|face| face.families.iter().any(|(n, _)| n == name))
+			})
+			.or_else(|| {
+				fontdb
+					.faces()
+					.find_map(|f| f.families.first().map(|(name, _)| name.clone()))
+			})
+			.unwrap_or_default();
 		let fonts = OnceLock::new();
-		let _ = fonts.set(fonts_from_db(fontdb));
+		let _ = fonts.set(Fonts {
+			db: fontdb,
+			default_family,
+		});
 		Self { cfg, fonts }
 	}
 
@@ -325,24 +349,44 @@ fn with_stats(
 	}
 }
 
-fn fonts_from_db(db: Arc<resvg::usvg::fontdb::Database>) -> Fonts {
-	let default_family = db
-		.faces()
-		.find_map(|f| f.families.first().map(|(name, _)| name.clone()))
-		.unwrap_or_default();
-	Fonts { db, default_family }
-}
-
 fn build_fonts(cfg: &ProcessorConfig) -> Fonts {
 	use resvg::usvg::fontdb;
 	let mut db = fontdb::Database::new();
 	if cfg.load_system_fonts {
 		db.load_system_fonts();
 	}
-	db.load_font_source(fontdb::Source::Binary(Arc::new(include_bytes!(
+	for dir in &cfg.font_dirs {
+		if dir.is_dir() {
+			db.load_fonts_dir(dir);
+		}
+	}
+	let embedded = db.load_font_source(fontdb::Source::Binary(Arc::new(include_bytes!(
 		"../asset/font/Aileron-Light.otf"
 	))));
-	fonts_from_db(Arc::new(db))
+	let embedded_family = embedded
+		.first()
+		.and_then(|id| db.face(*id))
+		.and_then(|face| face.families.first())
+		.map(|(name, _)| name.clone())
+		.unwrap_or_default();
+	// DB の並び順 (= 読み込んだ順) に頼らず、既定のフォントを決める。
+	let default_family = cfg
+		.default_font_family
+		.clone()
+		.filter(|name| {
+			db.faces()
+				.any(|face| face.families.iter().any(|(n, _)| n == name))
+		})
+		.unwrap_or(embedded_family);
+	// fontdb は総称フォント名を Arial / Times New Roman / Courier New に割り当てていて、
+	// Linux ではほぼ見つからない。実際に入っているフォントに割り当て直す。
+	db.set_sans_serif_family(default_family.clone());
+	db.set_serif_family(default_family.clone());
+	db.set_monospace_family(default_family.clone());
+	Fonts {
+		db: Arc::new(db),
+		default_family,
+	}
 }
 
 #[cfg(test)]
@@ -429,6 +473,20 @@ mod tests {
 			decoded.pixels().any(|p| p.0[1] == 0),
 			"badge should contain transparent pixels"
 		);
+	}
+
+	#[test]
+	fn default_font_family_does_not_depend_on_db_order() {
+		let cfg = ProcessorConfig {
+			load_system_fonts: false,
+			..Default::default()
+		};
+		let fonts = build_fonts(&cfg);
+		assert!(!fonts.default_family.is_empty());
+		assert!(fonts
+			.db
+			.faces()
+			.any(|f| f.families.iter().any(|(n, _)| *n == fonts.default_family)));
 	}
 
 	#[test]
