@@ -1,7 +1,12 @@
-use axum::response::IntoResponse;
+use std::io::Cursor;
+use std::time::{Duration, Instant};
+
 use image::{AnimationDecoder, DynamicImage, GenericImage, GenericImageView};
 
-use crate::{error_header_value, Phase, RequestContext};
+use crate::{
+	AnimStats, Encoded, ProcessError, ProcessErrorKind, ProcessOptions, ProcessStats,
+	ProcessorConfig,
+};
 
 /// Header-only dimension probe (no pixel allocation). Returns None for
 /// formats the `image` crate cannot guess (JXL/JP2/JXR have per-path checks).
@@ -362,395 +367,265 @@ fn gif_animation_within_budget(data: &[u8], max_decode_pixels: u64) -> Result<()
 	}
 }
 
-impl RequestContext {
-	fn decode_limit_response(&mut self, width: u64, height: u64) -> axum::response::Response {
-		let message = format!("DecodeDimensions {}x{} over limit", width, height);
-		let value = reqwest::header::HeaderValue::from_bytes(message.as_bytes())
-			.unwrap_or_else(|_| reqwest::header::HeaderValue::from_static("DecodeLimit"));
-		self.headers.append("X-Proxy-Error", value);
-		(axum::http::StatusCode::BAD_GATEWAY, self.headers.clone()).into_response()
+/// フェーズ計測。`f` の実行時間を `acc` に加算する。
+fn timed<T>(acc: &mut Duration, f: impl FnOnce() -> T) -> T {
+	let start = Instant::now();
+	let result = f();
+	*acc += start.elapsed();
+	result
+}
+
+fn decode_limit_error(width: u64, height: u64) -> ProcessError {
+	ProcessError::coded(
+		ProcessErrorKind::DecodeLimit,
+		format!("DecodeDimensions {}x{} over limit", width, height),
+		"DecodeLimit",
+	)
+}
+
+/// 事前スキャンのエラーを分類する。上限超過はDecodeLimit、それ以外はDecode。
+fn budget_error(error: &str, message: String, code: &'static str) -> ProcessError {
+	let kind = if error.contains("FramesLimit") || error.contains("DecodePixels") {
+		ProcessErrorKind::DecodeLimit
+	} else {
+		ProcessErrorKind::Decode
+	};
+	ProcessError::coded(kind, message, code)
+}
+
+fn frames_limit_error() -> ProcessError {
+	let message = format!("FramesLimit {}", ANIMATION_FRAMES_LIMIT);
+	ProcessError::coded(ProcessErrorKind::DecodeLimit, message, "FramesLimit")
+}
+
+fn resize_error() -> ProcessError {
+	ProcessError::coded(ProcessErrorKind::Internal, "resize failed", "Internal")
+}
+
+fn jxl_error(e: impl std::fmt::Debug) -> ProcessError {
+	ProcessError::coded(
+		ProcessErrorKind::Decode,
+		format!("JpegXL Error:{:?}", e),
+		"JpegXLError",
+	)
+}
+
+pub(crate) fn image_size_hint(opts: &ProcessOptions, cfg: &ProcessorConfig) -> (u32, u32) {
+	const WEBP_MAX_DIMENSION: u32 = 16383;
+	if opts.badge {
+		return (96, 96);
+	}
+	if opts.r#static {
+		return (498, 422);
+	}
+	if opts.emoji {
+		return (WEBP_MAX_DIMENSION, 128);
+	}
+	if opts.preview {
+		return (200, 200);
+	}
+	if opts.avatar {
+		return (WEBP_MAX_DIMENSION, 320);
+	}
+	(cfg.max_pixels, cfg.max_pixels)
+}
+
+pub(crate) fn resize(
+	img: DynamicImage,
+	opts: &ProcessOptions,
+	cfg: &ProcessorConfig,
+) -> Option<DynamicImage> {
+	let (width, height) = image_size_hint(opts, cfg);
+	if opts.badge {
+		let img = if img.dimensions() == (width, height) {
+			img
+		} else {
+			resize_inner(img, width, height, cfg.filter_type.into())?
+		};
+		let img = img.into_luma8();
+		let mut canvas = image::GrayAlphaImage::new(width, height);
+		let x_start = (width - img.width()) / 2;
+		let y_start = (height - img.height()) / 2;
+		let mut sub_canvas = canvas.sub_image(x_start, y_start, width - x_start, height - y_start);
+		for (y, rows) in img.rows().enumerate() {
+			for (x, p) in rows.enumerate() {
+				let p: image::LumaA<u8> = [p.0[0], p.0[0]].into();
+				sub_canvas.put_pixel(x as u32, y as u32, p);
+			}
+		}
+		return Some(DynamicImage::ImageLumaA8(canvas));
+	}
+	let max_width = width.min(img.width());
+	let max_height = height.min(img.height());
+	let filter = cfg.filter_type.into();
+	if img.dimensions() == (max_width, max_height) {
+		return Some(img);
+	}
+	resize_inner(img, max_width, max_height, filter)
+}
+
+pub(crate) fn exif_rotate(src: &[u8], img: DynamicImage) -> DynamicImage {
+	let exifreader = rexif::parse_buffer_quiet(src);
+	if let Ok(exif) = exifreader.0 {
+		for e in exif.entries {
+			if e.tag == rexif::ExifTag::Orientation {
+				return match e.value.to_i64(0).unwrap_or(0) {
+					2 => DynamicImage::ImageRgba8(image::imageops::flip_horizontal(&img)),
+					3 => DynamicImage::ImageRgba8(image::imageops::rotate180(&img)),
+					4 => DynamicImage::ImageRgba8(image::imageops::flip_vertical(&img)),
+					5 => DynamicImage::ImageRgba8(image::imageops::flip_horizontal(
+						&image::imageops::rotate90(&img),
+					)),
+					6 => DynamicImage::ImageRgba8(image::imageops::rotate90(&img)),
+					7 => DynamicImage::ImageRgba8(image::imageops::flip_horizontal(
+						&image::imageops::rotate270(&img),
+					)),
+					8 => DynamicImage::ImageRgba8(image::imageops::rotate270(&img)),
+					_ => img,
+				};
+			}
+		}
+	}
+	img
+}
+
+pub(crate) type Codec = Result<image::ImageFormat, Option<image::ImageError>>;
+
+/// 先頭バイトから形式を推定する。判定できず`Content-Type`がTGAならTGAとして扱う。
+pub(crate) fn guess_codec(src: &[u8], content_type: Option<&str>) -> Codec {
+	let codec = image::guess_format(src).map_err(Some);
+	if codec.is_err() {
+		if let Some("image/x-targa" | "image/x-tga") = content_type {
+			return Ok(image::ImageFormat::Tga);
+		}
+	}
+	codec
+}
+
+/// 1回の変換処理。入力・設定と、計測値を持ち回る。
+pub(crate) struct Job<'a> {
+	pub(crate) src: &'a [u8],
+	pub(crate) opts: &'a ProcessOptions,
+	pub(crate) cfg: &'a ProcessorConfig,
+	pub(crate) codec: Codec,
+	pub(crate) stats: ProcessStats,
+}
+
+type Output = Result<Encoded, ProcessError>;
+
+impl<'a> Job<'a> {
+	pub(crate) fn new(
+		src: &'a [u8],
+		opts: &'a ProcessOptions,
+		cfg: &'a ProcessorConfig,
+		codec: Codec,
+	) -> Self {
+		Self {
+			src,
+			opts,
+			cfg,
+			codec,
+			stats: ProcessStats::default(),
+		}
 	}
 
-	pub(crate) fn image_size_hint(&self) -> (u32, u32) {
-		const WEBP_MAX_DIMENSION: u32 = 16383;
-		if self.parms.badge.is_some() {
-			return (96, 96);
-		}
-		if self.parms.r#static.is_some() {
-			return (498, 422);
-		}
-		if self.parms.emoji.is_some() {
-			return (WEBP_MAX_DIMENSION, 128);
-		}
-		if self.parms.preview.is_some() {
-			return (200, 200);
-		}
-		if self.parms.avatar.is_some() {
-			return (WEBP_MAX_DIMENSION, 320);
-		}
-		(self.config.max_pixels, self.config.max_pixels)
+	fn content_type(&self) -> Option<&'a str> {
+		self.opts.content_type_hint.as_deref()
 	}
-	pub(crate) fn resize(&self, img: DynamicImage) -> Option<DynamicImage> {
-		let (width, height) = self.image_size_hint();
-		if self.parms.badge.is_some() {
-			let img = if img.dimensions() == (width, height) {
-				img
-			} else {
-				resize(img, width, height, self.config.filter_type.into())?
-			};
-			let img = img.into_luma8();
-			let mut canvas = image::GrayAlphaImage::new(width, height);
-			let x_start = (width - img.width()) / 2;
-			let y_start = (height - img.height()) / 2;
-			let mut sub_canvas =
-				canvas.sub_image(x_start, y_start, width - x_start, height - y_start);
-			for (y, rows) in img.rows().enumerate() {
-				for (x, p) in rows.enumerate() {
-					let p: image::LumaA<u8> = [p.0[0], p.0[0]].into();
-					sub_canvas.put_pixel(x as u32, y as u32, p);
-				}
-			}
-			return Some(DynamicImage::ImageLumaA8(canvas));
+
+	pub(crate) fn encode_img(&mut self) -> Output {
+		let max_decode_pixels = self.cfg.max_decode_pixels;
+		if self.codec.is_err() && crate::mng::is_mng_or_jng(self.src) {
+			return self.encode_mng();
 		}
-		let max_width = width.min(img.width());
-		let max_height = height.min(img.height());
-		let filter = self.config.filter_type.into();
-		if img.dimensions() == (max_width, max_height) {
-			return Some(img);
-		}
-		resize(img, max_width, max_height, filter)
-	}
-	pub(crate) fn encode_img(&mut self) -> axum::response::Response {
-		let max_decode_pixels = (self.config.max_size / 4).max(1);
-		if self.codec.is_err() && crate::mng::is_mng_or_jng(&self.src_bytes) {
-			return self.encode_mng(max_decode_pixels);
-		}
-		if self.codec.is_err() && libvips_dep::is_vips(&self.src_bytes) {
-			let decoded = {
-				let _dg = self.phase_guard(Phase::Decode);
-				libvips_dep::decode(&self.src_bytes, max_decode_pixels)
-			};
+		if self.codec.is_err() && libvips_dep::is_vips(self.src) {
+			let src = self.src;
+			let decoded = timed(&mut self.stats.decode, || {
+				libvips_dep::decode(src, max_decode_pixels)
+			});
 			return match decoded {
 				Ok(img) => self.response_img(img),
-				Err(error) => {
-					self.headers.append(
-						"X-Proxy-Error",
-						error_header_value(format!("VIPS Error:{error}"), "VIPSError"),
-					);
-					(axum::http::StatusCode::BAD_GATEWAY, self.headers.clone()).into_response()
-				}
+				Err(error) => Err(ProcessError::coded(
+					ProcessErrorKind::Decode,
+					format!("VIPS Error:{error}"),
+					"VIPSError",
+				)),
 			};
 		}
 		if let Ok(codec) = self.codec {
 			if let Ok((width, height)) =
-				image::ImageReader::with_format(std::io::Cursor::new(&self.src_bytes), codec)
-					.into_dimensions()
+				image::ImageReader::with_format(Cursor::new(self.src), codec).into_dimensions()
 			{
 				if !dimensions_allowed_for(max_decode_pixels, width as u64, height as u64) {
-					return self.decode_limit_response(width as u64, height as u64);
+					return Err(decode_limit_error(width as u64, height as u64));
 				}
 			}
 		}
-		if self.parms.r#static.is_some() {
+		if self.opts.r#static {
 			return self.encode_single();
 		}
-		if self.parms.badge.is_some() {
+		if self.opts.badge {
 			return self.encode_single();
 		}
 		let codec = match &self.codec {
-			Ok(codec) => codec,
+			Ok(codec) => *codec,
 			Err(e) => {
-				match self
-					.headers
-					.get("Content-Type")
-					.map(|s| std::str::from_utf8(s.as_bytes()))
-				{
-					Some(Ok("image/jxl")) => {
-						return self.encode_jxl(max_decode_pixels);
-					}
+				return match self.content_type() {
+					Some("image/jxl") => self.encode_jxl(),
 					#[cfg(feature = "avif-decoder")]
-					Some(Ok("image/avif")) => {
-						return self.encode_avif_seq(max_decode_pixels);
-					}
-					Some(Ok("image/jp2")) => {
-						let dimensions = jpeg2k::DumpImage::from_bytes(&self.src_bytes)
-							.ok()
-							.map(|dump| (dump.img.width(), dump.img.height()));
-						if let Some((width, height)) = dimensions {
-							if !dimensions_allowed_for(
-								max_decode_pixels,
-								width as u64,
-								height as u64,
-							) {
-								return self.decode_limit_response(width as u64, height as u64);
-							}
-						}
-						let img = {
-							let _dg = self.phase_guard(Phase::Decode);
-							let img = jpeg2k::Image::from_bytes(&self.src_bytes)
-								.map(|img| DynamicImage::try_from(&img));
-							img.map(|r| r.map_err(|e| e.to_string()))
-								.map_err(|e| e.to_string())
-								.unwrap_or_else(Err)
-						};
-						let img = match img {
-							Ok(img) => img,
-							Err(e) => {
-								self.headers.append(
-									"X-Proxy-Error",
-									error_header_value(
-										format!("Jpeg2000 Error:{:?}", e),
-										"Jpeg2000 Error",
-									),
-								);
-								return (axum::http::StatusCode::BAD_GATEWAY, self.headers.clone())
-									.into_response();
-							}
-						};
-						return self.response_img(img);
-					}
-					Some(Ok("image/jxr")) => {
-						fn decode_jxr(
-							src_bytes: &[u8],
-							max_decode_pixels: u64,
-						) -> Result<Result<DynamicImage, String>, jpegxr::JXRError>
-						{
-							use jpegxr::{ImageDecode, PixelInfo};
-							let mut decoder =
-								ImageDecode::with_reader(std::io::Cursor::new(src_bytes))?;
-							let (width, height) = decoder.get_size()?;
-							if !dimensions_allowed_for(
-								max_decode_pixels,
-								width as u64,
-								height as u64,
-							) {
-								return Ok(Err(format!(
-									"DecodeDimensions {}x{} over limit",
-									width, height
-								)));
-							}
-							let info = PixelInfo::from_format(decoder.get_pixel_format()?);
-							let stride = width as usize * info.bits_per_pixel() / 8;
-							let size = stride * height as usize;
-							let mut buffer = vec![0u8; size];
-							decoder.alpha_mode(info.has_alpha());
-							decoder.copy_all(&mut buffer, stride)?;
-							let img = jpegxr_img(
-								width as u32,
-								height as u32,
-								stride,
-								buffer,
-								info.format(),
-							);
-							Ok(img.ok_or_else(|| {
-								format!(
-									"color_format={:?}&bgr={}&channels={}&format={:?}",
-									info.color_format(),
-									info.bgr(),
-									info.channels(),
-									info.format()
-								)
-							}))
-						}
-						let decoded = {
-							let _dg = self.phase_guard(Phase::Decode);
-							decode_jxr(&self.src_bytes, max_decode_pixels)
-						};
-						match decoded {
-							Ok(Ok(img)) => {
-								return self.response_img(img);
-							}
-							Ok(Err(e)) => {
-								self.headers.append(
-									"X-Proxy-Error",
-									error_header_value(
-										format!("JpegXR decode pixels {:?}", e),
-										"JpegXR decode pixels",
-									),
-								);
-								return (axum::http::StatusCode::BAD_GATEWAY, self.headers.clone())
-									.into_response();
-							}
-							Err(e) => {
-								self.headers.append(
-									"X-Proxy-Error",
-									error_header_value(
-										format!("JpegXR decode bytes {:?}", e),
-										"JpegXR decode bytes",
-									),
-								);
-								return (axum::http::StatusCode::BAD_GATEWAY, self.headers.clone())
-									.into_response();
-							}
-						}
-					}
-					Some(Ok("image/heic")) => {
-						let decode_options = heic_rs::DecodeOptions {
-							max_pixels: Some(64 * 1024 * 1024),
-							threads: Some(1),
-							layout: heic_rs::PixelLayout::Rgba8,
-							..Default::default()
-						};
-						let decoded_img = heic_rs::decode(&self.src_bytes, &decode_options);
-						let img = match decoded_img {
-							Ok(img) => {
-								let buf = match img.layout {
-									heic_rs::PixelLayout::Rgba8 => {
-										image::RgbaImage::from_raw(img.width, img.height, img.data)
-											.map(DynamicImage::ImageRgba8)
-									}
-									_ => image::RgbImage::from_raw(img.width, img.height, img.data)
-										.map(DynamicImage::ImageRgb8),
-								};
-								match buf {
-									Some(img) => img,
-									None => {
-										self.headers.append(
-											"X-Proxy-Error",
-											"Invalid HEIC pixel buffer".parse().unwrap(),
-										);
-										return (
-											axum::http::StatusCode::BAD_GATEWAY,
-											self.headers.clone(),
-										)
-											.into_response();
-									}
-								}
-							}
-							Err(e) => {
-								self.headers.append(
-									"X-Proxy-Error",
-									error_header_value(format!("HEIC Error:{:?}", e), "HEIC Error"),
-								);
-								return (axum::http::StatusCode::BAD_GATEWAY, self.headers.clone())
-									.into_response();
-							}
-						};
-						return self.response_img(img);
-					}
-					Some(Ok("application/pdf")) => {
-						fn decode_pdf(src_bytes: &[u8]) -> Result<DynamicImage, String> {
-							use hayro::hayro_interpret::InterpreterSettings;
-							use hayro::hayro_syntax::Pdf;
-							use hayro::{render, RenderCache, RenderSettings};
-
-							const MAX_RENDER_DIMENSION: f32 = 2000.0;
-
-							let pdf = Pdf::new(src_bytes.to_vec()).map_err(|e| format!("{e:?}"))?;
-							let page = pdf.pages().first().ok_or("PDF has no pages")?;
-
-							let (width, height) = page.render_dimensions();
-							let longest = width.max(height);
-
-							if !longest.is_finite() || longest <= 0.0 {
-								return Err("Invalid PDF page dimensions".to_owned());
-							}
-
-							let scale = (MAX_RENDER_DIMENSION / longest).min(1.0);
-							let settings = RenderSettings {
-								x_scale: scale,
-								y_scale: scale,
-								..Default::default()
-							};
-
-							let cache = RenderCache::new();
-							let interpreter_settings = InterpreterSettings::default();
-							let pixmap = render(page, &cache, &interpreter_settings, &settings);
-							let width = pixmap.width() as u32;
-							let height = pixmap.height() as u32;
-							let rgba = pixmap
-								.take_unpremultiplied()
-								.into_iter()
-								.flat_map(|pixel| pixel.to_u8_array())
-								.collect::<Vec<u8>>();
-
-							let image = image::RgbaImage::from_raw(width, height, rgba)
-								.ok_or("Invalid PDF pixel buffer")?;
-
-							Ok(DynamicImage::ImageRgba8(image))
-						}
-
-						let img = {
-							let _dg = self.phase_guard(Phase::Decode);
-							decode_pdf(&self.src_bytes)
-						};
-
-						match img {
-							Ok(img) => return self.response_img(img),
-							Err(e) => {
-								self.headers.append(
-									"X-Proxy-Error",
-									error_header_value(format!("PDF Error:{:?}", e), "PDF Error"),
-								);
-								return (axum::http::StatusCode::BAD_GATEWAY, self.headers.clone())
-									.into_response();
-							}
-						}
-					}
-					_ => {
-						self.headers.append(
-							"X-Proxy-Error",
-							error_header_value(format!("CodecError:{:?}", e), "CodecError"),
-						);
-						return (axum::http::StatusCode::BAD_GATEWAY, self.headers.clone())
-							.into_response();
-					}
-				}
+					Some("image/avif") => self.encode_avif_seq(),
+					Some("image/jp2") => self.encode_jp2(),
+					Some("image/jxr") => self.encode_jxr(),
+					Some("image/heic") => self.encode_heic(),
+					Some("application/pdf") => self.encode_pdf(),
+					_ => Err(ProcessError::coded(
+						ProcessErrorKind::Unsupported,
+						format!("CodecError:{:?}", e),
+						"CodecError",
+					)),
+				};
 			}
 		};
 		match codec {
 			image::ImageFormat::Jpeg => {
-				let img: Result<image::RgbImage, _> = {
-					let _dg = self.phase_guard(Phase::Decode);
-					turbojpeg::decompress_image(&self.src_bytes)
-				};
+				let src = self.src;
+				let img: Result<image::RgbImage, _> =
+					timed(&mut self.stats.decode, || turbojpeg::decompress_image(src));
 				match img {
 					Ok(img) => self.response_img(DynamicImage::ImageRgb8(img)),
 					Err(_) => self.encode_single(),
 				}
 			}
 			image::ImageFormat::Png => {
-				let decoder = match image::codecs::png::PngDecoder::new(std::io::Cursor::new(
-					&self.src_bytes,
-				)) {
+				let decoder = match image::codecs::png::PngDecoder::new(Cursor::new(self.src)) {
 					Ok(decoder) => decoder,
 					Err(_) => return self.encode_single(),
 				};
 				if !decoder.is_apng().unwrap_or(false) {
 					return self.encode_single();
 				}
-				if let Err(e) = png_apng_within_budget(&self.src_bytes, max_decode_pixels) {
-					self.headers.append(
-						"X-Proxy-Error",
-						error_header_value(format!("ApngAnim {}", e), "ApngAnim"),
-					);
-					return (axum::http::StatusCode::BAD_GATEWAY, self.headers.clone())
-						.into_response();
+				if let Err(e) = png_apng_within_budget(self.src, max_decode_pixels) {
+					return Err(budget_error(&e, format!("ApngAnim {}", e), "ApngAnim"));
 				}
-				let normalized = if png_bit_depth(&self.src_bytes) == Some(16) {
-					match normalize_16bit_apng(&self.src_bytes) {
+				let normalized = if png_bit_depth(self.src) == Some(16) {
+					match normalize_16bit_apng(self.src) {
 						Ok(data) => Some(data),
 						Err(error) => {
-							self.headers.append(
-								"X-Proxy-Error",
-								error_header_value(
-									format!("ApngNormalize {error}"),
-									"ApngNormalize",
-								),
-							);
-							return (axum::http::StatusCode::BAD_GATEWAY, self.headers.clone())
-								.into_response();
+							return Err(ProcessError::coded(
+								ProcessErrorKind::Decode,
+								format!("ApngNormalize {error}"),
+								"ApngNormalize",
+							));
 						}
 					}
 				} else {
 					None
 				};
-				let decode_bytes = normalized.as_deref().unwrap_or(&self.src_bytes);
-				let decoder =
-					match image::codecs::png::PngDecoder::new(std::io::Cursor::new(decode_bytes)) {
-						Ok(decoder) => decoder,
-						Err(_) => return self.encode_single(),
-					};
+				let decode_bytes = normalized.as_deref().unwrap_or(self.src);
+				let decoder = match image::codecs::png::PngDecoder::new(Cursor::new(decode_bytes)) {
+					Ok(decoder) => decoder,
+					Err(_) => return self.encode_single(),
+				};
 				match decoder.apng() {
 					Ok(frames) => {
 						let loop_count = 0; //TODO 現在ループ回数を取得するAPIが無いため無限ループ
@@ -760,15 +635,10 @@ impl RequestContext {
 				}
 			}
 			image::ImageFormat::Gif => {
-				if let Err(e) = gif_animation_within_budget(&self.src_bytes, max_decode_pixels) {
-					self.headers.append(
-						"X-Proxy-Error",
-						error_header_value(format!("GifAnim {}", e), "GifAnim"),
-					);
-					return (axum::http::StatusCode::BAD_GATEWAY, self.headers.clone())
-						.into_response();
+				if let Err(e) = gif_animation_within_budget(self.src, max_decode_pixels) {
+					return Err(budget_error(&e, format!("GifAnim {}", e), "GifAnim"));
 				}
-				match image::codecs::gif::GifDecoder::new(std::io::Cursor::new(&self.src_bytes)) {
+				match image::codecs::gif::GifDecoder::new(Cursor::new(self.src)) {
 					Ok(a) => {
 						let loop_count = 0; //TODO 現在ループ回数を取得するAPIが無いため無限ループ
 						self.encode_anim(a.into_frames(), loop_count)
@@ -777,39 +647,22 @@ impl RequestContext {
 				}
 			}
 			image::ImageFormat::WebP => {
-				let a = match image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(
-					&self.src_bytes,
-				)) {
+				let a = match image::codecs::webp::WebPDecoder::new(Cursor::new(self.src)) {
 					Ok(a) => a,
 					Err(_) => return self.encode_single(),
 				};
 				if a.has_animation() {
-					let max_decode_pixels = (self.config.max_size / 4).max(1);
-					if let Err(e) = webp_animation_within_budget(&self.src_bytes, max_decode_pixels)
-					{
-						self.headers.append(
-							"X-Proxy-Error",
-							error_header_value(format!("WebPAnim {}", e), "WebPAnim"),
-						);
-						return (axum::http::StatusCode::BAD_GATEWAY, self.headers.clone())
-							.into_response();
+					if let Err(e) = webp_animation_within_budget(self.src, max_decode_pixels) {
+						return Err(budget_error(&e, format!("WebPAnim {}", e), "WebPAnim"));
 					}
-					let decoder = webp::AnimDecoder::new(&self.src_bytes);
+					let decoder = webp::AnimDecoder::new(self.src);
 					if let Ok(mut dec) = decoder.decode() {
 						let mut offset = 0;
 						let mut frames = vec![];
 						dec.sort_by_time_stamp();
 						for frame in dec.into_iter() {
 							if frames.len() >= ANIMATION_FRAMES_LIMIT as usize {
-								let mut headers = self.headers.clone();
-								headers.append(
-									"X-Proxy-Error",
-									format!("FramesLimit {}", ANIMATION_FRAMES_LIMIT)
-										.parse()
-										.unwrap(),
-								);
-								return (axum::http::StatusCode::BAD_GATEWAY, headers)
-									.into_response();
+								return Err(frames_limit_error());
 							}
 							let img = if frame.get_layout().is_alpha() {
 								let Some(image) = image::ImageBuffer::from_raw(
@@ -835,7 +688,7 @@ impl RequestContext {
 							if delay < 0 {
 								continue;
 							}
-							let delay = std::time::Duration::from_millis(delay as u64);
+							let delay = Duration::from_millis(delay as u64);
 							let delay = image::Delay::from_saturating_duration(delay);
 							let frame = image::Frame::from_parts(img, 0, 0, delay);
 							frames.push(Ok(frame));
@@ -850,22 +703,198 @@ impl RequestContext {
 				}
 			}
 			#[cfg(feature = "avif-decoder")]
-			image::ImageFormat::Avif => self.encode_avif_seq(max_decode_pixels),
+			image::ImageFormat::Avif => self.encode_avif_seq(),
 			_ => self.encode_single(),
 		}
 	}
-	fn encode_jxl(&mut self, max_decode_pixels: u64) -> axum::response::Response {
-		let image = {
-			let _dg = self.phase_guard(Phase::Decode);
-			jxl_oxide::JxlImage::builder().read(std::io::Cursor::new(&self.src_bytes))
+
+	fn encode_jp2(&mut self) -> Output {
+		let max_decode_pixels = self.cfg.max_decode_pixels;
+		let dimensions = jpeg2k::DumpImage::from_bytes(self.src)
+			.ok()
+			.map(|dump| (dump.img.width(), dump.img.height()));
+		if let Some((width, height)) = dimensions {
+			if !dimensions_allowed_for(max_decode_pixels, width as u64, height as u64) {
+				return Err(decode_limit_error(width as u64, height as u64));
+			}
+		}
+		let src = self.src;
+		let img = timed(&mut self.stats.decode, || {
+			let img = jpeg2k::Image::from_bytes(src).map(|img| DynamicImage::try_from(&img));
+			img.map(|r| r.map_err(|e| e.to_string()))
+				.map_err(|e| e.to_string())
+				.unwrap_or_else(Err)
+		});
+		match img {
+			Ok(img) => self.response_img(img),
+			Err(e) => Err(ProcessError::coded(
+				ProcessErrorKind::Decode,
+				format!("Jpeg2000 Error:{:?}", e),
+				"Jpeg2000 Error",
+			)),
+		}
+	}
+
+	fn encode_jxr(&mut self) -> Output {
+		fn decode_jxr(
+			src_bytes: &[u8],
+			max_decode_pixels: u64,
+		) -> Result<Result<DynamicImage, String>, jpegxr::JXRError> {
+			use jpegxr::{ImageDecode, PixelInfo};
+			let mut decoder = ImageDecode::with_reader(Cursor::new(src_bytes))?;
+			let (width, height) = decoder.get_size()?;
+			if !dimensions_allowed_for(max_decode_pixels, width as u64, height as u64) {
+				return Ok(Err(format!(
+					"DecodeDimensions {}x{} over limit",
+					width, height
+				)));
+			}
+			let info = PixelInfo::from_format(decoder.get_pixel_format()?);
+			let stride = width as usize * info.bits_per_pixel() / 8;
+			let size = stride * height as usize;
+			let mut buffer = vec![0u8; size];
+			decoder.alpha_mode(info.has_alpha());
+			decoder.copy_all(&mut buffer, stride)?;
+			let img = jpegxr_img(width as u32, height as u32, stride, buffer, info.format());
+			Ok(img.ok_or_else(|| {
+				format!(
+					"color_format={:?}&bgr={}&channels={}&format={:?}",
+					info.color_format(),
+					info.bgr(),
+					info.channels(),
+					info.format()
+				)
+			}))
+		}
+		let src = self.src;
+		let max_decode_pixels = self.cfg.max_decode_pixels;
+		let decoded = timed(&mut self.stats.decode, || {
+			decode_jxr(src, max_decode_pixels)
+		});
+		match decoded {
+			Ok(Ok(img)) => self.response_img(img),
+			Ok(Err(e)) => {
+				let kind = if e.starts_with("DecodeDimensions") {
+					ProcessErrorKind::DecodeLimit
+				} else {
+					ProcessErrorKind::Decode
+				};
+				Err(ProcessError::coded(
+					kind,
+					format!("JpegXR decode pixels {:?}", e),
+					"JpegXR decode pixels",
+				))
+			}
+			Err(e) => Err(ProcessError::coded(
+				ProcessErrorKind::Decode,
+				format!("JpegXR decode bytes {:?}", e),
+				"JpegXR decode bytes",
+			)),
+		}
+	}
+
+	fn encode_heic(&mut self) -> Output {
+		let decode_options = heic_rs::DecodeOptions {
+			max_pixels: Some(64 * 1024 * 1024),
+			threads: Some(1),
+			layout: heic_rs::PixelLayout::Rgba8,
+			..Default::default()
 		};
-		let mut image = match image {
-			Ok(image) => image,
+		let decoded_img = heic_rs::decode(self.src, &decode_options);
+		let img = match decoded_img {
+			Ok(img) => {
+				let buf = match img.layout {
+					heic_rs::PixelLayout::Rgba8 => {
+						image::RgbaImage::from_raw(img.width, img.height, img.data)
+							.map(DynamicImage::ImageRgba8)
+					}
+					_ => image::RgbImage::from_raw(img.width, img.height, img.data)
+						.map(DynamicImage::ImageRgb8),
+				};
+				match buf {
+					Some(img) => img,
+					None => {
+						return Err(ProcessError::coded(
+							ProcessErrorKind::Decode,
+							"Invalid HEIC pixel buffer",
+							"Invalid HEIC pixel buffer",
+						));
+					}
+				}
+			}
 			Err(e) => {
-				self.headers.append("X-Proxy-Error", jxl_error_value(e));
-				return (axum::http::StatusCode::BAD_GATEWAY, self.headers.clone()).into_response();
+				return Err(ProcessError::coded(
+					ProcessErrorKind::Decode,
+					format!("HEIC Error:{:?}", e),
+					"HEIC Error",
+				));
 			}
 		};
+		self.response_img(img)
+	}
+
+	fn encode_pdf(&mut self) -> Output {
+		fn decode_pdf(src_bytes: &[u8]) -> Result<DynamicImage, String> {
+			use hayro::hayro_interpret::InterpreterSettings;
+			use hayro::hayro_syntax::Pdf;
+			use hayro::{render, RenderCache, RenderSettings};
+
+			const MAX_RENDER_DIMENSION: f32 = 2000.0;
+
+			let pdf = Pdf::new(src_bytes.to_vec()).map_err(|e| format!("{e:?}"))?;
+			let page = pdf.pages().first().ok_or("PDF has no pages")?;
+
+			let (width, height) = page.render_dimensions();
+			let longest = width.max(height);
+
+			if !longest.is_finite() || longest <= 0.0 {
+				return Err("Invalid PDF page dimensions".to_owned());
+			}
+
+			let scale = (MAX_RENDER_DIMENSION / longest).min(1.0);
+			let settings = RenderSettings {
+				x_scale: scale,
+				y_scale: scale,
+				..Default::default()
+			};
+
+			let cache = RenderCache::new();
+			let interpreter_settings = InterpreterSettings::default();
+			let pixmap = render(page, &cache, &interpreter_settings, &settings);
+			let width = pixmap.width() as u32;
+			let height = pixmap.height() as u32;
+			let rgba = pixmap
+				.take_unpremultiplied()
+				.into_iter()
+				.flat_map(|pixel| pixel.to_u8_array())
+				.collect::<Vec<u8>>();
+
+			let image = image::RgbaImage::from_raw(width, height, rgba)
+				.ok_or("Invalid PDF pixel buffer")?;
+
+			Ok(DynamicImage::ImageRgba8(image))
+		}
+
+		let src = self.src;
+		let img = timed(&mut self.stats.decode, || decode_pdf(src));
+
+		match img {
+			Ok(img) => self.response_img(img),
+			Err(e) => Err(ProcessError::coded(
+				ProcessErrorKind::Decode,
+				format!("PDF Error:{:?}", e),
+				"PDF Error",
+			)),
+		}
+	}
+
+	fn encode_jxl(&mut self) -> Output {
+		let max_decode_pixels = self.cfg.max_decode_pixels;
+		let src = self.src;
+		let image = timed(&mut self.stats.decode, || {
+			jxl_oxide::JxlImage::builder().read(Cursor::new(src))
+		});
+		let mut image = image.map_err(jxl_error)?;
 
 		if image.pixel_format().has_black() {
 			image.request_color_encoding(jxl_oxide::EnumColourEncoding::srgb(
@@ -875,64 +904,48 @@ impl RequestContext {
 
 		let (width, height) = (image.width(), image.height());
 		if !dimensions_allowed_for(max_decode_pixels, width as u64, height as u64) {
-			return self.decode_limit_response(width as u64, height as u64);
+			return Err(decode_limit_error(width as u64, height as u64));
 		}
 
 		let keyframes = image.num_loaded_keyframes();
 		let animated = image.image_header().metadata.animation.is_some() && keyframes > 1;
 		if animated && !image.is_loading_done() {
-			self.headers
-				.append("X-Proxy-Error", "JpegXLTruncated".parse().unwrap());
-			return (axum::http::StatusCode::BAD_GATEWAY, self.headers.clone()).into_response();
+			return Err(ProcessError::coded(
+				ProcessErrorKind::Decode,
+				"JpegXLTruncated",
+				"JpegXLTruncated",
+			));
 		}
 
 		if !animated {
-			let render = {
-				let _dg = self.phase_guard(Phase::Decode);
-				image.render_frame(0)
-			};
-			let render = match render {
-				Ok(render) => render,
-				Err(e) => {
-					self.headers.append("X-Proxy-Error", jxl_error_value(e));
-					return (axum::http::StatusCode::BAD_GATEWAY, self.headers.clone())
-						.into_response();
-				}
-			};
-			let img = match jxl_render_to_image(&render) {
-				Some(img) => img,
-				None => {
-					self.headers.append(
-						"X-Proxy-Error",
-						"JpegXLUnsupportedPixelFormat".parse().unwrap(),
-					);
-					return (axum::http::StatusCode::BAD_GATEWAY, self.headers.clone())
-						.into_response();
-				}
-			};
+			let render = timed(&mut self.stats.decode, || image.render_frame(0));
+			let render = render.map_err(jxl_error)?;
+			let img = jxl_render_to_image(&render).ok_or_else(|| {
+				ProcessError::coded(
+					ProcessErrorKind::Decode,
+					"JpegXLUnsupportedPixelFormat",
+					"JpegXLUnsupportedPixelFormat",
+				)
+			})?;
 			return self.response_img(img);
 		}
 
 		let canvas_pixels = (width as u64).saturating_mul(height as u64);
 		let frame_count = keyframes as u64;
 		if frame_count > ANIMATION_FRAMES_LIMIT {
-			self.headers.append(
-				"X-Proxy-Error",
-				format!("FramesLimit {}>{}", frame_count, ANIMATION_FRAMES_LIMIT)
-					.parse()
-					.unwrap(),
-			);
-			return (axum::http::StatusCode::BAD_GATEWAY, self.headers.clone()).into_response();
+			return Err(ProcessError::coded(
+				ProcessErrorKind::DecodeLimit,
+				format!("FramesLimit {}>{}", frame_count, ANIMATION_FRAMES_LIMIT),
+				"FramesLimit",
+			));
 		}
 		let total_pixels = canvas_pixels.saturating_mul(frame_count);
 		if total_pixels > max_decode_pixels {
-			self.headers.append(
-				"X-Proxy-Error",
-				format!("DecodePixels {}>{}", total_pixels, max_decode_pixels)
-					.parse()
-					.unwrap(),
-			);
-			return (axum::http::StatusCode::BAD_GATEWAY, self.headers.clone()).into_response();
+			return Err(ProcessError::coded(
+				ProcessErrorKind::DecodeLimit,
+				format!("DecodePixels {}>{}", total_pixels, max_decode_pixels),
+				"DecodePixels",
+			));
 		}
 
 		let anim = image.image_header().metadata.animation.as_ref().unwrap();
@@ -946,38 +959,18 @@ impl RequestContext {
 
 		for keyframe in 0..keyframes {
 			if collected.len() >= ANIMATION_FRAMES_LIMIT as usize {
-				self.headers.append(
-					"X-Proxy-Error",
-					format!("FramesLimit {}", ANIMATION_FRAMES_LIMIT)
-						.parse()
-						.unwrap(),
-				);
-				return (axum::http::StatusCode::BAD_GATEWAY, self.headers.clone()).into_response();
+				return Err(frames_limit_error());
 			}
 
-			let render = {
-				let _dg = self.phase_guard(Phase::Decode);
-				image.render_frame(keyframe)
-			};
-			let render = match render {
-				Ok(render) => render,
-				Err(e) => {
-					self.headers.append("X-Proxy-Error", jxl_error_value(e));
-					return (axum::http::StatusCode::BAD_GATEWAY, self.headers.clone())
-						.into_response();
-				}
-			};
-			let img = match jxl_render_to_image(&render) {
-				Some(img) => img,
-				None => {
-					self.headers.append(
-						"X-Proxy-Error",
-						"JpegXLUnsupportedPixelFormat".parse().unwrap(),
-					);
-					return (axum::http::StatusCode::BAD_GATEWAY, self.headers.clone())
-						.into_response();
-				}
-			};
+			let render = timed(&mut self.stats.decode, || image.render_frame(keyframe));
+			let render = render.map_err(jxl_error)?;
+			let img = jxl_render_to_image(&render).ok_or_else(|| {
+				ProcessError::coded(
+					ProcessErrorKind::Decode,
+					"JpegXLUnsupportedPixelFormat",
+					"JpegXLUnsupportedPixelFormat",
+				)
+			})?;
 			cumulative_ticks = cumulative_ticks.saturating_add(render.duration() as u64);
 			let cumulative_ms = cumulative_ticks
 				.saturating_mul(tps_den)
@@ -985,116 +978,124 @@ impl RequestContext {
 				/ tps_num;
 			let dur_ms = cumulative_ms.saturating_sub(emitted_ms);
 			emitted_ms = cumulative_ms;
-			let delay =
-				image::Delay::from_saturating_duration(std::time::Duration::from_millis(dur_ms));
+			let delay = image::Delay::from_saturating_duration(Duration::from_millis(dur_ms));
 			collected.push(Ok(image::Frame::from_parts(img.into_rgba8(), 0, 0, delay)));
 		}
 
 		if collected.is_empty() {
-			self.headers
-				.append("X-Proxy-Error", "NoAvailableFrames".parse().unwrap());
-			return (axum::http::StatusCode::BAD_GATEWAY, self.headers.clone()).into_response();
+			return Err(ProcessError::coded(
+				ProcessErrorKind::Decode,
+				"NoAvailableFrames",
+				"NoAvailableFrames",
+			));
 		}
 
 		let frames = image::Frames::new(Box::new(collected.into_iter()));
 		self.encode_anim(frames, loop_count)
 	}
+
 	#[cfg(feature = "avif-decoder")]
-	fn encode_avif_seq(&mut self, max_decode_pixels: u64) -> axum::response::Response {
-		let first_frame_only = self.parms.r#static.is_some() || self.parms.badge.is_some();
-		let seq = {
-			let _dg = self.phase_guard(Phase::Decode);
+	fn encode_avif_seq(&mut self) -> Output {
+		let first_frame_only = self.opts.r#static || self.opts.badge;
+		let src = self.src;
+		let max_decode_pixels = self.cfg.max_decode_pixels;
+		let seq = timed(&mut self.stats.decode, || {
 			crate::avif_seq::decode(
-				&self.src_bytes,
+				src,
 				max_decode_pixels,
 				ANIMATION_FRAMES_LIMIT,
 				first_frame_only,
 			)
-		};
+		});
 		let seq = match seq {
 			Ok(Some(seq)) => seq,
 			Ok(None) => {
-				let decoded = {
-					let _dg = self.phase_guard(Phase::Decode);
-					image::load_from_memory_with_format(&self.src_bytes, image::ImageFormat::Avif)
-				};
+				let decoded = timed(&mut self.stats.decode, || {
+					image::load_from_memory_with_format(src, image::ImageFormat::Avif)
+				});
 				return match decoded {
 					Ok(img) => self.response_img(img),
-					Err(error) => {
-						self.headers.append(
-							"X-Proxy-Error",
-							error_header_value(format!("DecodeError_{:?}", error), "AvifError"),
-						);
-						(axum::http::StatusCode::BAD_GATEWAY, self.headers.clone()).into_response()
-					}
+					Err(error) => Err(ProcessError::coded(
+						ProcessErrorKind::Decode,
+						format!("DecodeError_{:?}", error),
+						"AvifError",
+					)),
 				};
 			}
 			Err(error) => {
-				self.headers.append(
-					"X-Proxy-Error",
-					error_header_value(format!("AvifSeq {}", error), "AvifError"),
-				);
-				return (axum::http::StatusCode::BAD_GATEWAY, self.headers.clone()).into_response();
+				return Err(ProcessError::coded(
+					ProcessErrorKind::Decode,
+					format!("AvifSeq {}", error),
+					"AvifError",
+				));
 			}
 		};
 		if first_frame_only || seq.frames.len() == 1 {
 			let Some(frame) = seq.frames.into_iter().next() else {
-				self.headers.append(
-					"X-Proxy-Error",
-					error_header_value("NoAvailableFrames", "AvifError"),
-				);
-				return (axum::http::StatusCode::BAD_GATEWAY, self.headers.clone()).into_response();
+				return Err(ProcessError::coded(
+					ProcessErrorKind::Decode,
+					"NoAvailableFrames",
+					"AvifError",
+				));
 			};
 			return self.response_img(DynamicImage::ImageRgba8(frame.image));
 		}
 		let frames = seq.frames.into_iter().map(|frame| {
-			let delay = image::Delay::from_saturating_duration(std::time::Duration::from_millis(
-				frame.duration_ms,
-			));
+			let delay =
+				image::Delay::from_saturating_duration(Duration::from_millis(frame.duration_ms));
 			Ok(image::Frame::from_parts(frame.image, 0, 0, delay))
 		});
 		self.encode_anim(image::Frames::new(Box::new(frames)), 0)
 	}
-	fn encode_mng(&mut self, max_decode_pixels: u64) -> axum::response::Response {
-		let first_frame_only = self.parms.r#static.is_some() || self.parms.badge.is_some();
-		let anim = {
-			let _dg = self.phase_guard(Phase::Decode);
+
+	fn encode_mng(&mut self) -> Output {
+		let first_frame_only = self.opts.r#static || self.opts.badge;
+		let src = self.src;
+		let max_decode_pixels = self.cfg.max_decode_pixels;
+		let anim = timed(&mut self.stats.decode, || {
 			crate::mng::decode(
-				&self.src_bytes,
+				src,
 				max_decode_pixels,
 				ANIMATION_FRAMES_LIMIT,
 				first_frame_only,
 			)
-		};
+		});
 		let anim = match anim {
 			Ok(anim) => anim,
 			Err(error) => {
-				self.headers.append(
-					"X-Proxy-Error",
-					error_header_value(format!("MngAnim {}", error), "MngError"),
-				);
-				return (axum::http::StatusCode::BAD_GATEWAY, self.headers.clone()).into_response();
+				return Err(ProcessError::coded(
+					ProcessErrorKind::Decode,
+					format!("MngAnim {}", error),
+					"MngError",
+				));
 			}
 		};
 		if first_frame_only || anim.frames.len() == 1 {
 			if let Some(frame) = anim.frames.into_iter().next() {
 				return self.response_img(DynamicImage::ImageRgba8(frame.into_buffer()));
 			}
-			self.headers.append(
-				"X-Proxy-Error",
-				error_header_value("NoAvailableFrames", "MngError"),
-			);
-			return (axum::http::StatusCode::BAD_GATEWAY, self.headers.clone()).into_response();
+			return Err(ProcessError::coded(
+				ProcessErrorKind::Decode,
+				"NoAvailableFrames",
+				"MngError",
+			));
 		}
 		let loop_count = anim.loop_count;
 		let frames = image::Frames::new(Box::new(anim.frames.into_iter().map(Ok)));
 		self.encode_anim(frames, loop_count)
 	}
-	fn encode_anim(&self, frames: image::Frames, loop_count: u32) -> axum::response::Response {
-		let _g = self.phase_guard(Phase::Encode);
+
+	pub(crate) fn encode_anim(&mut self, frames: image::Frames, loop_count: u32) -> Output {
+		let start = Instant::now();
+		let result = self.encode_anim_inner(frames, loop_count);
+		self.stats.encode += start.elapsed();
+		result
+	}
+
+	fn encode_anim_inner(&mut self, frames: image::Frames, loop_count: u32) -> Output {
 		let mut conf = webp::WebPConfig::new().unwrap();
-		conf.quality = self.config.webp_quality;
-		conf.method = self.config.webp_method;
+		conf.quality = self.cfg.webp_quality;
+		conf.method = self.cfg.webp_method;
 		let mut size: Option<(u32, u32)> = None;
 		let mut encoder = None;
 		let mut available_frames: u32 = 0;
@@ -1105,25 +1106,15 @@ impl RequestContext {
 			let mut frame_index: u32 = 0;
 			for frame in frames {
 				if frame_index >= FRAMES_LIMIT {
-					let mut headers = self.headers.clone();
-					headers.append(
-						"X-Proxy-Error",
-						format!("FramesLimit {}", FRAMES_LIMIT).parse().unwrap(),
-					);
-					return (axum::http::StatusCode::BAD_GATEWAY, headers).into_response();
+					return Err(frames_limit_error());
 				}
 				frame_index += 1;
 				if let Ok(frame) = frame {
 					// libwebpのタイムスタンプはフレームの表示開始時刻
 					let start = timestamp;
-					timestamp += std::time::Duration::from(frame.delay()).as_millis() as i32;
-					let img = image::DynamicImage::ImageRgba8(frame.into_buffer());
-					let img = match self.resize(img) {
-						Some(img) => img,
-						None => {
-							return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response()
-						}
-					};
+					timestamp += Duration::from(frame.delay()).as_millis() as i32;
+					let img = DynamicImage::ImageRgba8(frame.into_buffer());
+					let img = resize(img, self.opts, self.cfg).ok_or_else(resize_error)?;
 					if let Some(size) = size {
 						if size.0 == img.width() && size.1 == img.height() {
 							//ok
@@ -1155,224 +1146,140 @@ impl RequestContext {
 				}
 			}
 		}
-		let mut headers = self.headers.clone();
 		if size.is_none() || encoder.is_none() {
-			headers.append("X-Proxy-Error", "NoAvailableFrames0".parse().unwrap());
-			return (axum::http::StatusCode::BAD_GATEWAY, headers).into_response();
+			return Err(ProcessError::coded(
+				ProcessErrorKind::Decode,
+				"NoAvailableFrames0",
+				"NoAvailableFrames0",
+			));
 		};
 		if available_frames == 0 || encoder.is_none() {
-			headers.append("X-Proxy-Error", "NoAvailableFrames".parse().unwrap());
-			return (axum::http::StatusCode::BAD_GATEWAY, headers).into_response();
+			return Err(ProcessError::coded(
+				ProcessErrorKind::Decode,
+				"NoAvailableFrames",
+				"NoAvailableFrames",
+			));
 		};
 		let mut buf = encoder.unwrap().encode();
 		set_last_anmf_duration(&mut buf, timestamp.max(0) as u32);
-		self.record_anim(available_frames, self.src_bytes.len(), buf.len());
+		self.stats.anim = Some(AnimStats {
+			frames: available_frames,
+			in_bytes: self.src.len(),
+			out_bytes: buf.len(),
+		});
 		tracing::debug!(
 			frames = available_frames as u64,
-			in_bytes = self.src_bytes.len() as u64,
+			in_bytes = self.src.len() as u64,
 			out_bytes = buf.len() as u64,
 			"encode_anim"
 		);
-		headers.remove("Content-Type");
-		headers.append("Content-Type", "image/webp".parse().unwrap());
-		headers.remove("Cache-Control");
-		if let Some(e) = err {
-			headers.append(
-				"X-Proxy-Error",
-				error_header_value(
-					format!("WebPAnimEncodeError:{:?}", e),
-					"WebPAnimEncodeError",
-				),
-			);
-		} else {
-			headers.append(
-				"Cache-Control",
-				"max-age=31536000, immutable".parse().unwrap(),
-			);
-		}
-		Self::disposition_ext(&mut headers, ".webp");
-		let body = buf.to_vec();
-		self.cache_response(200, &headers, &body);
-		(axum::http::StatusCode::OK, headers, body).into_response()
+		let warning = err.map(|e| format!("WebPAnimEncodeError:{:?}", e));
+		Ok(Encoded::new(buf.to_vec(), "image/webp", ".webp", warning))
 	}
-	fn encode_single(&mut self) -> axum::response::Response {
-		let img = {
-			let _dg = self.phase_guard(Phase::Decode);
-			let max_alloc = (self.config.max_size / 4).max(1).saturating_mul(4);
-			let max_decode_pixels = (self.config.max_size / 4).max(1);
-			let img = match &self.codec {
+
+	fn encode_single(&mut self) -> Output {
+		let src = self.src;
+		let codec = &self.codec;
+		let max_decode_pixels = self.cfg.max_decode_pixels;
+		let img = timed(&mut self.stats.decode, || {
+			let max_alloc = max_decode_pixels.saturating_mul(4);
+			match codec {
 				Ok(codec) => {
-					let mut reader = image::ImageReader::with_format(
-						std::io::Cursor::new(&self.src_bytes),
-						*codec,
-					);
+					let mut reader = image::ImageReader::with_format(Cursor::new(src), *codec);
 					let mut limits = image::Limits::default();
 					limits.max_alloc = Some(max_alloc);
 					reader.limits(limits);
 					match reader.decode() {
-						Ok(image) => Ok(image),
-						Err(error) if *codec == image::ImageFormat::Ico => {
-							decode_embedded_ico_png(&self.src_bytes, max_decode_pixels, max_alloc)
-								.map_err(|fallback_error| {
+						Ok(image) => Ok(Ok(image)),
+						Err(error) if *codec == image::ImageFormat::Ico => Ok(
+							decode_embedded_ico_png(src, max_decode_pixels, max_alloc).map_err(
+								|fallback_error| {
 									format!("{error:?}; IcoPngFallback_{fallback_error}")
-								})
-						}
-						Err(error) => Err(format!("{error:?}")),
+								},
+							),
+						),
+						Err(error) => Ok(Err(format!("{error:?}"))),
 					}
 				}
-				Err(Some(e)) => Err(format!("{:?}", e)),
-				_ => {
-					self.headers
-						.append("X-Proxy-Error", "Unknown Format".parse().unwrap());
-					return (axum::http::StatusCode::BAD_GATEWAY, self.headers.clone())
-						.into_response();
-				}
-			};
-			match img {
-				Ok(img) => img,
-				Err(e) => {
-					self.headers.append(
-						"X-Proxy-Error",
-						error_header_value(format!("DecodeError_{}", e), "DecodeError"),
-					);
-					return (axum::http::StatusCode::BAD_GATEWAY, self.headers.clone())
-						.into_response();
-				}
+				Err(Some(e)) => Ok(Err(format!("{:?}", e))),
+				_ => Err(ProcessError::coded(
+					ProcessErrorKind::Unsupported,
+					"Unknown Format",
+					"Unknown Format",
+				)),
 			}
-		};
-		self.response_img(img)
+		})?;
+		match img {
+			Ok(img) => self.response_img(img),
+			Err(e) => Err(ProcessError::coded(
+				ProcessErrorKind::Decode,
+				format!("DecodeError_{}", e),
+				"DecodeError",
+			)),
+		}
 	}
-	pub(crate) fn response_img(&mut self, img: DynamicImage) -> axum::response::Response {
-		let _g = self.phase_guard(Phase::Encode);
+
+	pub(crate) fn response_img(&mut self, img: DynamicImage) -> Output {
+		let start = Instant::now();
+		let result = self.response_img_inner(img);
+		self.stats.encode += start.elapsed();
+		result
+	}
+
+	fn response_img_inner(&mut self, img: DynamicImage) -> Output {
 		let img = match self.codec {
-			Ok(image::ImageFormat::Jpeg) | Ok(image::ImageFormat::Tiff) => self.exif_rotate(img),
+			Ok(image::ImageFormat::Jpeg) | Ok(image::ImageFormat::Tiff) => {
+				exif_rotate(self.src, img)
+			}
 			_ => img,
 		};
-		let img = match self.resize(img) {
-			Some(img) => img,
-			None => return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-		};
+		let img = resize(img, self.opts, self.cfg).ok_or_else(resize_error)?;
 		let mut buf = vec![];
-		self.headers.remove("Content-Type");
-		let format = if self.parms.badge.is_some() {
-			self.headers
-				.append("Content-Type", "image/png".parse().unwrap());
-			Self::disposition_ext(&mut self.headers, ".png");
-			image::ImageFormat::Png
+		let (format, content_type, ext) = if self.opts.badge {
+			(image::ImageFormat::Png, "image/png", ".png")
+		} else if self.opts.accept_avif && self.cfg.encode_avif {
+			(image::ImageFormat::Avif, "image/avif", ".avif")
 		} else {
-			if self.is_accept_avif {
-				self.headers
-					.append("Content-Type", "image/avif".parse().unwrap());
-				Self::disposition_ext(&mut self.headers, ".avif");
-				image::ImageFormat::Avif
+			let rgba = img.into_rgba8();
+			let has_transparency = rgba.pixels().any(|p| p.0[3] < 255);
+			if has_transparency {
+				let width = rgba.width();
+				let height = rgba.height();
+				let encoder = webp::Encoder::from_rgba(rgba.as_raw(), width, height);
+				let mut config = webp::WebPConfig::new().unwrap();
+				config.quality = self.cfg.webp_quality;
+				config.method = self.cfg.webp_method;
+				return match encoder.encode_advanced(&config) {
+					Ok(mem) => {
+						buf.extend_from_slice(&mem);
+						Ok(Encoded::new(buf, "image/webp", ".webp", None))
+					}
+					Err(e) => Err(encode_error(e)),
+				};
 			} else {
-				let rgba = img.into_rgba8();
-				let has_transparency = rgba.pixels().any(|p| p.0[3] < 255);
-				if has_transparency {
-					let width = rgba.width();
-					let height = rgba.height();
-					let encoder = webp::Encoder::from_rgba(rgba.as_raw(), width, height);
-					let mut config = webp::WebPConfig::new().unwrap();
-					config.quality = self.config.webp_quality;
-					config.method = self.config.webp_method;
-					return match encoder.encode_advanced(&config) {
-						Ok(mem) => {
-							buf.extend_from_slice(&mem);
-							self.headers
-								.append("Content-Type", "image/webp".parse().unwrap());
-							self.headers.remove("Cache-Control");
-							self.headers.append(
-								"Cache-Control",
-								"max-age=31536000, immutable".parse().unwrap(),
-							);
-							Self::disposition_ext(&mut self.headers, ".webp");
-							self.cache_response(200, &self.headers.clone(), &buf);
-							(axum::http::StatusCode::OK, self.headers.clone(), buf).into_response()
-						}
-						Err(e) => {
-							self.headers.append(
-								"X-Proxy-Error",
-								error_header_value(format!("EncodeError_{:?}", e), "EncodeError"),
-							);
-							(axum::http::StatusCode::BAD_GATEWAY, self.headers.clone())
-								.into_response()
-						}
-					};
-				} else {
-					let quality = self.config.jpeg_quality;
-					return match turbojpeg::compress_image(
-						&rgba,
-						quality,
-						turbojpeg::Subsamp::Sub2x2,
-					) {
-						Ok(mem) => {
-							buf.extend_from_slice(&mem);
-							self.headers
-								.append("Content-Type", "image/jpeg".parse().unwrap());
-							self.headers.remove("Cache-Control");
-							self.headers.append(
-								"Cache-Control",
-								"max-age=31536000, immutable".parse().unwrap(),
-							);
-							Self::disposition_ext(&mut self.headers, ".jpeg");
-							self.cache_response(200, &self.headers.clone(), &buf);
-							(axum::http::StatusCode::OK, self.headers.clone(), buf).into_response()
-						}
-						Err(e) => {
-							self.headers.append(
-								"X-Proxy-Error",
-								error_header_value(format!("EncodeError_{:?}", e), "EncodeError"),
-							);
-							(axum::http::StatusCode::BAD_GATEWAY, self.headers.clone())
-								.into_response()
-						}
-					};
-				}
+				let quality = self.cfg.jpeg_quality;
+				return match turbojpeg::compress_image(&rgba, quality, turbojpeg::Subsamp::Sub2x2) {
+					Ok(mem) => {
+						buf.extend_from_slice(&mem);
+						Ok(Encoded::new(buf, "image/jpeg", ".jpeg", None))
+					}
+					Err(e) => Err(encode_error(e)),
+				};
 			}
 		};
-		match img.write_to(&mut std::io::Cursor::new(&mut buf), format) {
-			Ok(_) => {
-				self.headers.remove("Cache-Control");
-				self.headers.append(
-					"Cache-Control",
-					"max-age=31536000, immutable".parse().unwrap(),
-				);
-				self.cache_response(200, &self.headers.clone(), &buf);
-				(axum::http::StatusCode::OK, self.headers.clone(), buf).into_response()
-			}
-			Err(e) => {
-				self.headers.append(
-					"X-Proxy-Error",
-					error_header_value(format!("EncodeError_{:?}", e), "EncodeError"),
-				);
-				(axum::http::StatusCode::BAD_GATEWAY, self.headers.clone()).into_response()
-			}
+		match img.write_to(&mut Cursor::new(&mut buf), format) {
+			Ok(_) => Ok(Encoded::new(buf, content_type, ext, None)),
+			Err(e) => Err(encode_error(e)),
 		}
 	}
-	pub fn exif_rotate(&self, img: DynamicImage) -> DynamicImage {
-		let exifreader = rexif::parse_buffer_quiet(&self.src_bytes);
-		if let Ok(exif) = exifreader.0 {
-			for e in exif.entries {
-				if e.tag == rexif::ExifTag::Orientation {
-					return match e.value.to_i64(0).unwrap_or(0) {
-						2 => DynamicImage::ImageRgba8(image::imageops::flip_horizontal(&img)),
-						3 => DynamicImage::ImageRgba8(image::imageops::rotate180(&img)),
-						4 => DynamicImage::ImageRgba8(image::imageops::flip_vertical(&img)),
-						5 => DynamicImage::ImageRgba8(image::imageops::flip_horizontal(
-							&image::imageops::rotate90(&img),
-						)),
-						6 => DynamicImage::ImageRgba8(image::imageops::rotate90(&img)),
-						7 => DynamicImage::ImageRgba8(image::imageops::flip_horizontal(
-							&image::imageops::rotate270(&img),
-						)),
-						8 => DynamicImage::ImageRgba8(image::imageops::rotate270(&img)),
-						_ => img,
-					};
-				}
-			}
-		}
-		img
-	}
+}
+
+fn encode_error(e: impl std::fmt::Debug) -> ProcessError {
+	ProcessError::coded(
+		ProcessErrorKind::Encode,
+		format!("EncodeError_{:?}", e),
+		"EncodeError",
+	)
 }
 
 fn jpegxr_img(
@@ -1490,10 +1397,6 @@ pub fn image_to_frame(
 	}
 }
 
-fn jxl_error_value(e: impl std::fmt::Debug) -> reqwest::header::HeaderValue {
-	error_header_value(format!("JpegXL Error:{:?}", e), "JpegXLError")
-}
-
 fn jxl_render_to_image(render: &jxl_oxide::Render) -> Option<DynamicImage> {
 	let mut stream = render.stream();
 	let width = stream.width();
@@ -1513,7 +1416,7 @@ fn jxl_render_to_image(render: &jxl_oxide::Render) -> Option<DynamicImage> {
 	}
 }
 
-fn resize(
+fn resize_inner(
 	img: DynamicImage,
 	max_width: u32,
 	max_height: u32,
@@ -1553,21 +1456,6 @@ fn resize(
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::cache::{CacheConfig, CacheKey, ResponseCache};
-	use crate::{
-		default_cache_entry_max_bytes, default_cache_max_bytes, default_cache_stale_max_secs,
-		default_cache_ttl_secs, default_connect_timeout_ms, default_dns_cache_max_entries,
-		default_dns_negative_ttl_secs, default_dns_timeout_ms, default_dns_ttl_secs,
-		default_fetch_retry_delay_ms, default_inflight_buffer_budget, default_jpeg_quality,
-		default_max_concurrent_downloads, default_negative_cache_404_ttl_secs,
-		default_negative_cache_410_ttl_secs, default_negative_cache_max_entries,
-		default_otlp_export_interval_ms, default_otlp_service_name, default_passthrough_max_bytes,
-		default_slow_log_ms, default_source_cache_capacity_bytes,
-		default_source_cache_entry_max_bytes, default_source_cache_path,
-		default_source_cache_stale_secs, default_source_cache_ttl_secs, default_webp_method,
-		ConfigFile, FilterType, GlobalStats, PhaseTimings, RequestParams,
-	};
-
 	fn png_chunk(ctype: &[u8; 4], data: &[u8]) -> Vec<u8> {
 		let mut v = Vec::new();
 		v.extend_from_slice(&(data.len() as u32).to_be_bytes());
@@ -1842,96 +1730,13 @@ mod tests {
 		assert!(gif_animation_within_budget(&data, 1_000).is_ok());
 	}
 
-	fn test_request_context(max_size: u64) -> RequestContext {
-		RequestContext {
-			is_accept_avif: false,
-			headers: axum::http::HeaderMap::new(),
-			parms: RequestParams {
-				url: String::new(),
-				r#static: None,
-				emoji: None,
-				avatar: None,
-				preview: None,
-				badge: None,
-				fallback: None,
-			},
-			src_bytes: Vec::new(),
-			config: std::sync::Arc::new(ConfigFile {
-				bind_addr: "0.0.0.0:0".to_owned(),
-				timeout: 1000,
-				user_agent: "test".to_owned(),
-				max_size,
-				proxy: None,
-				filter_type: FilterType::Triangle,
-				max_pixels: 2048,
-				append_headers: vec![],
-				load_system_fonts: false,
-				webp_quality: 75.0,
-				encode_avif: false,
-				allowed_networks: None,
-				blocked_networks: None,
-				blocked_hosts: None,
-				unix_socket_permissions: None,
-				slow_log_ms: default_slow_log_ms(),
-				enable_cache: false,
-				cache_max_bytes: default_cache_max_bytes(),
-				cache_entry_max_bytes: default_cache_entry_max_bytes(),
-				cache_ttl_secs: default_cache_ttl_secs(),
-				negative_cache_404_ttl_secs: default_negative_cache_404_ttl_secs(),
-				negative_cache_410_ttl_secs: default_negative_cache_410_ttl_secs(),
-				negative_cache_max_entries: default_negative_cache_max_entries(),
-				passthrough_max_bytes: default_passthrough_max_bytes(),
-				dns_negative_ttl_secs: default_dns_negative_ttl_secs(),
-				dns_timeout_ms: default_dns_timeout_ms(),
-				dns_ttl_secs: default_dns_ttl_secs(),
-				dns_cache_max_entries: default_dns_cache_max_entries(),
-				jpeg_quality: default_jpeg_quality(),
-				webp_method: default_webp_method(),
-				max_concurrent_downloads: default_max_concurrent_downloads(),
-				inflight_buffer_budget_bytes: default_inflight_buffer_budget(),
-				connect_timeout_ms: default_connect_timeout_ms(),
-				fetch_retry_delay_ms: default_fetch_retry_delay_ms(),
-				host_throttle: None,
-				connect_breaker: None,
-				cache_stale_max_secs: default_cache_stale_max_secs(),
-				enable_source_cache: false,
-				source_cache_path: default_source_cache_path(),
-				source_cache_capacity_bytes: default_source_cache_capacity_bytes(),
-				source_cache_entry_max_bytes: default_source_cache_entry_max_bytes(),
-				source_cache_ttl_secs: default_source_cache_ttl_secs(),
-				source_cache_stale_secs: default_source_cache_stale_secs(),
-				otlp_metrics_endpoint: None,
-				otlp_export_interval_ms: default_otlp_export_interval_ms(),
-				otlp_service_name: default_otlp_service_name(),
-			}),
-			codec: Err(None),
-			dummy_img: std::sync::Arc::new(Vec::new()),
-			fontdb: std::sync::Arc::new(resvg::usvg::fontdb::Database::new()),
-			encode_semaphore: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
-			buffer_budget: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
-			dl_permit: None,
-			timings: std::sync::Arc::new(std::sync::Mutex::new(PhaseTimings::default())),
-			response_cache: std::sync::Arc::new(ResponseCache::new(CacheConfig {
-				enabled: false,
-				max_bytes: 0,
-				entry_max_bytes: 0,
-				ttl: std::time::Duration::ZERO,
-				stale_max: std::time::Duration::ZERO,
-			})),
-			cache_key: CacheKey {
-				url: String::new(),
-				is_static: false,
-				emoji: false,
-				avatar: false,
-				preview: false,
-				badge: false,
-				accept_avif: false,
-			},
-			is_static_path: false,
-			global_stats: std::sync::Arc::new(GlobalStats::new()),
-			source_cache: None,
-			stale_source: None,
-		}
+	fn test_config(max_size: u64) -> (ProcessorConfig, ProcessOptions) {
+		let cfg = ProcessorConfig {
+			max_decode_pixels: (max_size / 4).max(1),
+			load_system_fonts: false,
+			..Default::default()
+		};
+		(cfg, ProcessOptions::default())
 	}
 
 	fn make_frame() -> Result<image::Frame, image::ImageError> {
@@ -1950,9 +1755,9 @@ mod tests {
 		// (修正前は`allow_frames`が1000枚目で0になり誤ってFramesLimitエラーになっていた)。
 		let frames: Vec<_> = (0..ANIMATION_FRAMES_LIMIT).map(|_| make_frame()).collect();
 		let frames = image::Frames::new(Box::new(frames.into_iter()));
-		let ctx = test_request_context(1_000_000);
-		let resp = ctx.encode_anim(frames, 0);
-		assert_eq!(resp.status(), axum::http::StatusCode::OK);
+		let (cfg, opts) = test_config(1_000_000);
+		let mut job = Job::new(&[], &opts, &cfg, Err(None));
+		assert!(job.encode_anim(frames, 0).is_ok());
 	}
 	#[test]
 	fn encode_anim_rejects_over_frame_limit() {
@@ -1960,19 +1765,15 @@ mod tests {
 			.map(|_| make_frame())
 			.collect();
 		let frames = image::Frames::new(Box::new(frames.into_iter()));
-		let ctx = test_request_context(1_000_000);
-		let resp = ctx.encode_anim(frames, 0);
-		assert_eq!(resp.status(), axum::http::StatusCode::BAD_GATEWAY);
-		let err = resp
-			.headers()
-			.get("X-Proxy-Error")
-			.unwrap()
-			.to_str()
-			.unwrap();
+		let (cfg, opts) = test_config(1_000_000);
+		let mut job = Job::new(&[], &opts, &cfg, Err(None));
+		let err = job.encode_anim(frames, 0).unwrap_err();
+		assert_eq!(err.kind, ProcessErrorKind::DecodeLimit);
 		assert!(
-			err.contains(format!("FramesLimit {}", ANIMATION_FRAMES_LIMIT).as_str()),
+			err.message
+				.contains(format!("FramesLimit {}", ANIMATION_FRAMES_LIMIT).as_str()),
 			"{}",
-			err
+			err.message
 		);
 	}
 
@@ -1996,15 +1797,10 @@ mod tests {
 			})
 			.collect();
 		let frames = image::Frames::new(Box::new(frames.into_iter()));
-		let ctx = test_request_context(1_000_000);
-		let resp = ctx.encode_anim(frames, 0);
-		assert_eq!(resp.status(), axum::http::StatusCode::OK);
-		let body = tokio::runtime::Builder::new_current_thread()
-			.build()
-			.unwrap()
-			.block_on(axum::body::to_bytes(resp.into_body(), usize::MAX))
-			.unwrap();
-		anmf_durations(&body)
+		let (cfg, opts) = test_config(1_000_000);
+		let mut job = Job::new(&[], &opts, &cfg, Err(None));
+		let encoded = job.encode_anim(frames, 0).unwrap();
+		anmf_durations(&encoded.bytes)
 	}
 	#[test]
 	fn encode_anim_keeps_per_frame_durations() {

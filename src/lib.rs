@@ -1,0 +1,381 @@
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+#[cfg(feature = "serde")]
+use serde::{Deserialize, Serialize};
+
+#[cfg(feature = "avif-decoder")]
+mod avif_seq;
+#[cfg(feature = "server")]
+pub mod browsersafe;
+mod image_test;
+pub(crate) mod img;
+mod mng;
+mod svg;
+
+/// リサイズに使うフィルター。
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub enum FilterType {
+	Nearest,
+	Triangle,
+	CatmullRom,
+	Gaussian,
+	Lanczos3,
+}
+
+impl From<FilterType> for image::imageops::FilterType {
+	fn from(val: FilterType) -> Self {
+		match val {
+			FilterType::Nearest => image::imageops::Nearest,
+			FilterType::Triangle => image::imageops::Triangle,
+			FilterType::CatmullRom => image::imageops::CatmullRom,
+			FilterType::Gaussian => image::imageops::Gaussian,
+			FilterType::Lanczos3 => image::imageops::Lanczos3,
+		}
+	}
+}
+
+impl From<FilterType> for fast_image_resize::FilterType {
+	fn from(val: FilterType) -> Self {
+		match val {
+			FilterType::Nearest => fast_image_resize::FilterType::Box,
+			FilterType::Triangle => fast_image_resize::FilterType::Bilinear,
+			FilterType::CatmullRom => fast_image_resize::FilterType::CatmullRom,
+			FilterType::Gaussian => fast_image_resize::FilterType::Mitchell,
+			FilterType::Lanczos3 => fast_image_resize::FilterType::Lanczos3,
+		}
+	}
+}
+
+/// 画像処理の設定。
+#[derive(Clone, Debug)]
+pub struct ProcessorConfig {
+	pub max_pixels: u32,
+	pub max_decode_pixels: u64,
+	pub filter_type: FilterType,
+	pub webp_quality: f32,
+	/// WebPエンコードのmethod(0-6)。
+	pub webp_method: i32,
+	/// 透過の無い画像をJPEGで出力するときの品質(0-100)。
+	pub jpeg_quality: i32,
+	pub encode_avif: bool,
+	pub load_system_fonts: bool,
+}
+
+impl Default for ProcessorConfig {
+	fn default() -> Self {
+		Self {
+			max_pixels: 2048,
+			max_decode_pixels: 32 * 1024 * 1024 / 4,
+			filter_type: FilterType::Triangle,
+			webp_quality: 75.0,
+			webp_method: 4,
+			jpeg_quality: 85,
+			encode_avif: false,
+			load_system_fonts: true,
+		}
+	}
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ProcessOptions {
+	pub emoji: bool,
+	pub avatar: bool,
+	pub r#static: bool,
+	pub preview: bool,
+	pub badge: bool,
+	/// 入力の`Content-Type`。先頭バイトで判定できない形式(JPEG XL・HEIC・PDFなど)の判定に使う。
+	pub content_type_hint: Option<String>,
+	/// AVIFで出力してよいか。`ProcessorConfig::encode_avif`も有効なときだけAVIFにする。
+	pub accept_avif: bool,
+}
+
+/// アニメーションをエンコードしたときの計測値。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AnimStats {
+	pub frames: u32,
+	pub in_bytes: usize,
+	pub out_bytes: usize,
+}
+
+/// 処理の計測値。失敗したときも、そこまでの値を返す。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ProcessStats {
+	pub decode: Duration,
+	pub encode: Duration,
+	pub anim: Option<AnimStats>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Encoded {
+	pub bytes: Vec<u8>,
+	pub content_type: &'static str,
+	pub ext: &'static str,
+	/// 一部のフレームを落とすなど、結果が完全ではないときの理由。
+	/// Some のときは長期キャッシュさせないこと。
+	pub warning: Option<String>,
+	pub stats: ProcessStats,
+}
+
+impl Encoded {
+	pub(crate) fn new(
+		bytes: Vec<u8>,
+		content_type: &'static str,
+		ext: &'static str,
+		warning: Option<String>,
+	) -> Self {
+		Self {
+			bytes,
+			content_type,
+			ext,
+			warning,
+			stats: ProcessStats::default(),
+		}
+	}
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessErrorKind {
+	Unsupported,
+	DecodeLimit,
+	Decode,
+	Encode,
+	/// リサイズの失敗など、入力によらない内部エラー。
+	Internal,
+}
+
+impl ProcessErrorKind {
+	pub fn as_str(&self) -> &'static str {
+		match self {
+			ProcessErrorKind::Unsupported => "Unsupported",
+			ProcessErrorKind::DecodeLimit => "DecodeLimit",
+			ProcessErrorKind::Decode => "Decode",
+			ProcessErrorKind::Encode => "Encode",
+			ProcessErrorKind::Internal => "Internal",
+		}
+	}
+}
+
+#[derive(Debug)]
+pub struct ProcessError {
+	pub kind: ProcessErrorKind,
+	pub message: String,
+	/// エラーの短い識別子。`message`をHTTPヘッダーなどに使えないときの代わりに使う。
+	pub code: &'static str,
+	pub stats: ProcessStats,
+}
+
+impl ProcessError {
+	pub fn new(kind: ProcessErrorKind, message: impl Into<String>) -> Self {
+		Self::coded(kind, message, kind.as_str())
+	}
+
+	pub(crate) fn coded(
+		kind: ProcessErrorKind,
+		message: impl Into<String>,
+		code: &'static str,
+	) -> Self {
+		Self {
+			kind,
+			message: message.into(),
+			code,
+			stats: ProcessStats::default(),
+		}
+	}
+}
+
+impl std::fmt::Display for ProcessError {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		write!(f, "{}: {}", self.kind.as_str(), self.message)
+	}
+}
+
+impl std::error::Error for ProcessError {}
+
+/// MNG・JNGの先頭バイトか。
+pub fn is_mng_or_jng(head: &[u8]) -> bool {
+	mng::is_mng_or_jng(head)
+}
+
+/// AVIFシーケンス(avis)の先頭バイトか。
+#[cfg(feature = "avif-decoder")]
+pub fn is_avif_sequence(head: &[u8]) -> bool {
+	avif_seq::is_avif_sequence(head)
+}
+
+/// 縮小後の最大サイズ(幅, 高さ)。
+pub fn image_size_hint(opts: &ProcessOptions, cfg: &ProcessorConfig) -> (u32, u32) {
+	img::image_size_hint(opts, cfg)
+}
+
+fn is_svg(src: &[u8], content_type_hint: Option<&str>) -> bool {
+	if content_type_hint
+		.and_then(|s| s.split(';').next())
+		.is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case("image/svg+xml"))
+	{
+		return true;
+	}
+	//utf8にパースできて空白文字を削除した後の先頭部分が<svgの場合はsvg
+	std::str::from_utf8(src)
+		.map(|s| s.trim().starts_with("<svg"))
+		.unwrap_or(false)
+}
+
+pub(crate) struct Fonts {
+	pub(crate) db: Arc<resvg::usvg::fontdb::Database>,
+	pub(crate) default_family: String,
+}
+
+pub struct Processor {
+	cfg: ProcessorConfig,
+	fonts: OnceLock<Fonts>,
+}
+
+impl Processor {
+	/// フォントはここでは読み込まない。最初に SVG を処理するとき
+	/// (= blocking スレッドの上) で読み込む。
+	pub fn new(cfg: ProcessorConfig) -> Self {
+		Self {
+			cfg,
+			fonts: OnceLock::new(),
+		}
+	}
+
+	/// 呼び出し側で作ったフォント DB を使う。SVG の既定のフォントは DB の先頭のフォントにする。
+	pub fn with_fontdb(cfg: ProcessorConfig, fontdb: Arc<resvg::usvg::fontdb::Database>) -> Self {
+		let fonts = OnceLock::new();
+		let _ = fonts.set(fonts_from_db(fontdb));
+		Self { cfg, fonts }
+	}
+
+	pub fn config(&self) -> &ProcessorConfig {
+		&self.cfg
+	}
+
+	/// フォント DB を今すぐ作る。起動時に済ませて、最初の SVG の処理を遅くしたくない場合に使う。
+	/// フォントファイルを読むので、非同期ランタイムからは blocking スレッドで呼ぶこと。
+	/// 実際に使われる既定のフォント名を返す。
+	pub fn preload_fonts(&self) -> String {
+		self.fonts().default_family.clone()
+	}
+
+	fn fonts(&self) -> &Fonts {
+		self.fonts.get_or_init(|| build_fonts(&self.cfg))
+	}
+
+	/// 画像を同期で処理する。デコード・リサイズ・エンコードは CPU バウンドなため、
+	/// 非同期ランタイム上で呼び出す場合は `tokio::task::spawn_blocking` などの
+	/// ブロッキング用スレッドで実行すること。
+	///
+	/// # Errors
+	/// 形式非対応・デコード/エンコード失敗・デコード上限超過などでエラーを返す。
+	pub fn process(&self, src: &[u8], opts: &ProcessOptions) -> Result<Encoded, ProcessError> {
+		let hint = opts.content_type_hint.as_deref();
+		if is_svg(src, hint) {
+			let job = img::Job::new(src, opts, &self.cfg, Err(None));
+			return self.encode_svg(job);
+		}
+		let codec = img::guess_codec(src, hint);
+		let mut job = img::Job::new(src, opts, &self.cfg, codec);
+		let result = job.encode_img();
+		with_stats(result, job.stats)
+	}
+
+	fn encode_svg(&self, mut job: img::Job) -> Result<Encoded, ProcessError> {
+		let size_hint = img::image_size_hint(job.opts, job.cfg);
+		let fonts = self.fonts();
+		let start = std::time::Instant::now();
+		let rendered = svg::render_svg(
+			job.src,
+			fonts.db.clone(),
+			&fonts.default_family,
+			size_hint,
+			self.cfg.max_decode_pixels,
+		);
+		job.stats.decode += start.elapsed();
+		let result = match rendered {
+			Ok(img) => job.response_img(img),
+			Err(()) => Err(ProcessError::coded(
+				ProcessErrorKind::Decode,
+				"SvgEncodeError",
+				"SvgEncodeError",
+			)),
+		};
+		with_stats(result, job.stats)
+	}
+}
+
+fn with_stats(
+	result: Result<Encoded, ProcessError>,
+	stats: ProcessStats,
+) -> Result<Encoded, ProcessError> {
+	match result {
+		Ok(mut encoded) => {
+			encoded.stats = stats;
+			Ok(encoded)
+		}
+		Err(mut error) => {
+			error.stats = stats;
+			Err(error)
+		}
+	}
+}
+
+fn fonts_from_db(db: Arc<resvg::usvg::fontdb::Database>) -> Fonts {
+	let default_family = db
+		.faces()
+		.find_map(|f| f.families.first().map(|(name, _)| name.clone()))
+		.unwrap_or_default();
+	Fonts { db, default_family }
+}
+
+fn build_fonts(cfg: &ProcessorConfig) -> Fonts {
+	use resvg::usvg::fontdb;
+	let mut db = fontdb::Database::new();
+	if cfg.load_system_fonts {
+		db.load_system_fonts();
+	}
+	db.load_font_source(fontdb::Source::Binary(Arc::new(include_bytes!(
+		"../asset/font/Aileron-Light.otf"
+	))));
+	fonts_from_db(Arc::new(db))
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn process_dummy_png_avatar() {
+		let src = include_bytes!("../asset/dummy.png");
+		let processor = Processor::new(ProcessorConfig::default());
+		let opts = ProcessOptions {
+			avatar: true,
+			..Default::default()
+		};
+		let encoded = processor.process(src, &opts).unwrap();
+		assert!(!encoded.bytes.is_empty());
+		assert!(encoded.ext == ".webp" || encoded.ext == ".jpeg");
+	}
+
+	#[test]
+	fn svg_text_renders_without_system_fonts() {
+		let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="32"><text x="0" y="20" font-family="sans-serif">Ab</text></svg>"#;
+		let processor = Processor::new(ProcessorConfig {
+			load_system_fonts: false,
+			..Default::default()
+		});
+		let encoded = processor.process(svg, &ProcessOptions::default()).unwrap();
+		assert_eq!(encoded.content_type, "image/webp");
+	}
+
+	#[test]
+	fn unknown_format_is_unsupported() {
+		let processor = Processor::new(ProcessorConfig::default());
+		let err = processor
+			.process(b"not an image", &ProcessOptions::default())
+			.unwrap_err();
+		assert_eq!(err.kind, ProcessErrorKind::Unsupported);
+	}
+}

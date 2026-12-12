@@ -25,20 +25,16 @@ fn image_href_resolver(max_decode_pixels: u64) -> usvg::ImageHrefResolver<'stati
 pub(crate) fn render_svg(
 	src_bytes: &[u8],
 	fontdb: Arc<usvg::fontdb::Database>,
+	default_family: &str,
 	size_hint: (u32, u32),
 	max_decode_pixels: u64,
 ) -> Result<DynamicImage, ()> {
-	let mut options = usvg::Options {
-		fontdb: fontdb.clone(),
+	let options = usvg::Options {
+		fontdb,
+		font_family: default_family.to_owned(),
 		image_href_resolver: image_href_resolver(max_decode_pixels),
 		..Default::default()
 	};
-	for f in fontdb.faces() {
-		if let Some((name, _)) = f.families.first() {
-			options.font_family = name.to_owned();
-			break;
-		}
-	}
 	let tree = usvg::Tree::from_data(src_bytes, &options).map_err(|_| ())?;
 	let size = size(&tree);
 	let (width, height, scale) =
@@ -68,27 +64,6 @@ pub(crate) fn render_svg(
 	ImageBuffer::from_vec(width, height, rgba)
 		.map(DynamicImage::ImageRgba8)
 		.ok_or(())
-}
-
-pub(crate) async fn render_svg_blocking(
-	src_bytes: Vec<u8>,
-	fontdb: Arc<usvg::fontdb::Database>,
-	size_hint: (u32, u32),
-	max_decode_pixels: u64,
-	timeout_ms: u64,
-) -> Result<DynamicImage, ()> {
-	let task = tokio::task::spawn_blocking(move || {
-		render_svg(&src_bytes, fontdb, size_hint, max_decode_pixels)
-	});
-	let abort_handle = task.abort_handle();
-	match tokio::time::timeout(std::time::Duration::from_millis(timeout_ms.max(1)), task).await {
-		Ok(Ok(result)) => result,
-		Ok(Err(_)) => Err(()),
-		Err(_) => {
-			abort_handle.abort();
-			Err(())
-		}
-	}
 }
 
 fn size(tree: &usvg::Tree) -> usvg::Size {
