@@ -374,16 +374,30 @@ provisioning後は `Media Proxy` フォルダーに `Media Proxy Overview` ダ�
 
 ## media-proxy.jiskey.dev 向け運用設定
 
-`config.media-proxy.jiskey.dev.json` にIntel N95 (4コア, RAM 8GB) で稼働するmedia-proxy.jiskey.dev向けの運用設定を用意しています。主な変更点:
+`config.media-proxy.jiskey.dev.json` にIntel N95 (4コア, RAM 8GB) で稼働するmedia-proxy.jiskey.dev向けの運用設定を用意しています。主な設定:
 
-- **`cache_max_bytes`: 1GB** — キャッシュ滞留時間を確保する
-- **`cache_ttl_secs`: 43200** — キャッシュTTLを12時間に延長する
-- **`source_cache_capacity_bytes`: 25GiB** — 変換前レスポンスを永続volumeへ保存する
-- **`source_cache_ttl_secs`: 43200** — 12時間は上流へ再取得せず再変換する
-- **`source_cache_stale_secs`: 86400** — その後24時間は上流障害時の救済に使う
+**キャッシュ**
+- **`cache_max_bytes`: 2GiB** — 変換後キャッシュ（メモリ）の容量
+- **`cache_ttl_secs`: 43200 / `cache_stale_max_secs`: 86400** — 12時間は通常のヒット、その後24時間は上流障害時のstaleとして使う
+- **`source_cache_capacity_bytes`: 25GiB** — 変換前レスポンスを永続volumeのディスクキャッシュへ保存する
+- **`source_cache_ttl_secs`: 43200 / `source_cache_stale_secs`: 86400** — 12時間は上流へ再取得せず再変換し、その後24時間は上流障害時の救済に使う
+- **`negative_cache_404_ttl_secs`: 3600 / `negative_cache_410_ttl_secs`: 86400** — 存在しない画像の再取得を抑える
+
+**上流への接続**
+- **`timeout`: 30000 / `connect_timeout_ms`: 10000** — リクエスト全体と接続のタイムアウト
 - **`dns_cache_max_entries`: 4096** — 多数の連合先ホストを保持し、DNSキャッシュの回転を抑える
-- **`max_concurrent_downloads`: 128** — バースト時のダウンロード同時実行枠を拡大する
-- **`inflight_buffer_budget_bytes`: 512MB** — 同時ダウンロードの合計バイト予算を拡大する
+- **`max_concurrent_downloads`: 128 / `inflight_buffer_budget_bytes`: 512MB** — 同時ダウンロード数と、その合計バイト予算
+- **`passthrough_max_bytes`: 5MiB** — 変換が不要な画像を再エンコードせずに返す上限
+- **`connect_breaker`** — 接続できないホストへの要求を、3回連続の失敗で60秒（最大600秒）すぐ失敗させる
+
+**429対策（`host_throttle`）**
+- **`requests_per_second`: 8.0 / `burst`: 16 / `max_wait_ms`: 15000 / `queue_capacity`: 256** — 429を受けたホストの回復中の送信レートと待機の上限
+- **`recovery_drain_rate_per_second`: 2.5 / `recovery_drain_burst`: 5** — 回復後にキューにたまった要求を少しずつ送る
+- **`fail_open_on_wait_timeout`: true** — 待機上限まで送れなかった要求を、クールダウンが終わっていれば503にせず送る
+- **`observation_hosts`** — 429の多い`media.misskeyusercontent.com`と`opengraph.githubassets.com`を観測し、メトリクスでもホスト名を出す
+- **`proactive_hosts`** — `media.misskeyusercontent.com`に予防型の流量制御を適用する。学習状態は`proactive_state_path`（`/var/lib/media-proxy/proactive-state.json`）に保存する
+
+元画像キャッシュと学習状態の保存先は、`compose.example.yml`の`source-cache`・`proactive-state`ボリュームのように永続化してください。
 
 使い方:
 
