@@ -168,7 +168,7 @@ source cacheは要求元URLをキーに200レスポンスの本文を保存し�
 
 上流が429を返した場合、Rangeリクエストを除いて、最初に期限切れレスポンスキャッシュを確認し、利用できなければクールダウンを待って1回だけ再試行します。`host_throttle`が無効な場合も`Retry-After`または既定のクールダウンを待機します。通常のキュー待機上限に達した場合もstaleを優先し、利用できなければリクエスト全体の残り期限まで待機を継続します。その待機にも入れない場合は、上流接続用の時間を残した範囲で、通常キューとは独立したホスト別1並列の最終送信枠を試します。最終送信枠も上流クールダウンを迂回しません。開始レートは設定上限とリアクティブレートの低い方に制限し、Shadowに有効サンプルが1,000件以上あり429エピソードを1回以上観測済みの場合は、さらにShadow安全レート以下へ制限します。
 
-60秒ごとの`periodic_stats`ログでは`upstream_429_rescue_attempts`、`upstream_429_retry_saved`、`upstream_429_stale_saved`、`upstream_429_unrescued`で429救済結果を確認できます。最終送信枠は`throttle_deadline_fallback_attempts`、`throttle_deadline_fallback_acquired`、`throttle_initial_wait_timeouts`、`throttle_429_retry_wait_timeouts`、`throttle_connect_retry_wait_timeouts`で、取得成功と待機段階別の失敗を確認できます。取得後の上流結果は`throttle_deadline_fallback_response_2xx`、`throttle_deadline_fallback_response_429`、`throttle_deadline_fallback_response_other`、`throttle_deadline_fallback_connect_timeout`、`throttle_deadline_fallback_body_error`、`throttle_deadline_fallback_request_deadline_exceeded`で確認できます。
+60秒ごとの`periodic_stats`ログでは`upstream_429_rescue_attempts`、`upstream_429_retry_saved`、`upstream_429_stale_saved`、`upstream_429_unrescued`で429救済結果を確認できます。最終送信枠は`throttle_deadline_fallback_attempts`、`throttle_deadline_fallback_acquired`、`throttle_initial_wait_timeouts`、`throttle_429_retry_wait_timeouts`、`throttle_connect_retry_wait_timeouts`で、取得成功と待機段階別の失敗を確認できます。
 
 `observation_hosts`にホスト名を指定すると、`observation_interval_ms`（既定10000ms）ごとに`host_throttle_window`ログを出力します。ログにはホスト別の上流送信数、2xx・429・その他応答数、制御下通過数、拒否数、合計待機時間、現在・最大キュー深度、現在レート、トークン数、クールダウン残時間、回復状態が含まれます。通信・応答・待機・拒否がなくキューも空の観測窓は出力しません。空配列の場合は出力しません。
 
@@ -297,7 +297,6 @@ source cache参照結果の`result`は`fresh`、`stale`、`miss`、`error`、書
 | `media_proxy_connect_breaker_events_total`                            | Counter   | 接続ブレーカーのイベント別累積数     |
 | `media_proxy_upstream_429_rescue_outcomes_total`                      | Counter   | 上流429救済結果別累積数              |
 | `media_proxy_host_throttle_deadline_fallback_outcomes_total`          | Counter   | 最終送信枠結果別累積数               |
-| `media_proxy_host_throttle_deadline_fallback_terminal_outcomes_total` | Counter   | 最終送信枠取得後の上流結果別累積数   |
 | `media_proxy_dns_cache_requests_total`                                | Counter   | DNSキャッシュ結果別累積数            |
 | `media_proxy_dns_cache_entries`                                       | Gauge     | DNSキャッシュエントリ数              |
 | `media_proxy_dns_cache_capacity_entries`                              | Gauge     | DNSキャッシュエントリ上限            |
@@ -311,7 +310,6 @@ source cache参照結果の`result`は`fresh`、`stale`、`miss`、`error`、書
 DNSキャッシュ結果の属性 `result` は `hit`、`stale`、`miss` の3種類です。
 上流429救済結果の属性`result`は`retry_success`、`stale`、`unrescued`の3種類です。
 最終送信枠結果の属性`result`は`acquired`、`initial_timeout`、`429_retry_timeout`、`connect_retry_timeout`、`fail_open`の5種類です。`fail_open`は待機できなかった要求を`fail_open_on_wait_timeout`によりそのまま送信した件数です。
-最終送信枠取得後の上流結果の属性`result`は`response_2xx`、`response_429`、`response_other`、`connect_timeout`、`body_error`、`request_deadline_exceeded`の6種類です。同じ上流送信について複数の結果は記録しません。
 
 `media_proxy_host_throttle_requests_total`、`media_proxy_host_throttle_wait_duration`、`media_proxy_upstream_429_rescue_outcomes_total`、`media_proxy_host_throttle_deadline_fallback_outcomes_total`には、宛先ホストを表す属性`host`を付けます。`host_throttle.proactive_hosts`または`host_throttle.observation_hosts`に指定したホストだけホスト名を使い、それ以外は`other`にまとめます。
 
