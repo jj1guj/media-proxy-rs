@@ -7490,6 +7490,7 @@ impl RequestContext {
 						self.headers
 							.append("Content-Type", "application/pdf".parse().unwrap());
 					}
+					#[cfg(feature = "vips")]
 					if libvips_dep::is_vips(head) {
 						is_img = true;
 					}

@@ -538,6 +538,7 @@ impl<'a> Job<'a> {
 		if self.codec.is_err() && crate::mng::is_mng_or_jng(self.src) {
 			return self.encode_mng();
 		}
+		#[cfg(feature = "vips")]
 		if self.codec.is_err() && libvips_dep::is_vips(self.src) {
 			let src = self.src;
 			let decoded = timed(&mut self.stats.decode, || {
