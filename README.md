@@ -102,7 +102,7 @@ amd64ではデフォルトでx86-64-v3向けにビルドしますが、x86-64-v3
 - JPEG XL(jxl-oxide)
 - JPEG 2000(openjp2)
 - JPEG XR(jxrlib)
-- HEIC
+- HEIC(`heic` feature。既定で有効)
 - MNG (MNG-LC規格相当。埋め込まれたJNG(JPEG)メンバーもデコード)
 - JNG (単体 `.jng` ファイル、およびMNG埋め込みの両方に対応)
 - PDF

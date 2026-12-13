@@ -577,6 +577,7 @@ impl<'a> Job<'a> {
 					Some("image/avif") => self.encode_avif_seq(),
 					Some("image/jp2") => self.encode_jp2(),
 					Some("image/jxr") => self.encode_jxr(),
+					#[cfg(feature = "heic")]
 					Some("image/heic") => self.encode_heic(),
 					Some("application/pdf") => self.encode_pdf(),
 					_ => Err(ProcessError::coded(
@@ -794,6 +795,7 @@ impl<'a> Job<'a> {
 		}
 	}
 
+	#[cfg(feature = "heic")]
 	fn encode_heic(&mut self) -> Output {
 		let decode_options = heic_rs::DecodeOptions {
 			max_pixels: Some(64 * 1024 * 1024),
