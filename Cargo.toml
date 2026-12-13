@@ -83,6 +83,8 @@ rexif = "0.7"
 avif-decoder_dep = { path = "./avif-decoder_dep", optional = true }
 httpdate = { version = "1", optional = true }
 fast_image_resize = "6.1"
+lcms2 = "6.2"
+jpeg-decoder = { version = "0.3.2", default-features = false }
 jxl-oxide = { version = "0.12.6", features = ["image", "lcms2"] }
 jpeg2k = { version = "0.10.1", default-features = false, features = [
     "image",

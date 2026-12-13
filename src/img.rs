@@ -1,7 +1,7 @@
 use std::io::Cursor;
 use std::time::{Duration, Instant};
 
-use image::{AnimationDecoder, DynamicImage, GenericImage, GenericImageView};
+use image::{AnimationDecoder, DynamicImage, GenericImage, GenericImageView, ImageEncoder};
 
 use crate::{
 	AnimStats, Encoded, ProcessError, ProcessErrorKind, ProcessOptions, ProcessStats,
@@ -511,17 +511,13 @@ pub(crate) fn exif_rotate(src: &[u8], img: DynamicImage) -> DynamicImage {
 		for e in exif.entries {
 			if e.tag == rexif::ExifTag::Orientation {
 				return match e.value.to_i64(0).unwrap_or(0) {
-					2 => DynamicImage::ImageRgba8(image::imageops::flip_horizontal(&img)),
-					3 => DynamicImage::ImageRgba8(image::imageops::rotate180(&img)),
-					4 => DynamicImage::ImageRgba8(image::imageops::flip_vertical(&img)),
-					5 => DynamicImage::ImageRgba8(image::imageops::flip_horizontal(
-						&image::imageops::rotate90(&img),
-					)),
-					6 => DynamicImage::ImageRgba8(image::imageops::rotate90(&img)),
-					7 => DynamicImage::ImageRgba8(image::imageops::flip_horizontal(
-						&image::imageops::rotate270(&img),
-					)),
-					8 => DynamicImage::ImageRgba8(image::imageops::rotate270(&img)),
+					2 => img.fliph(),
+					3 => img.rotate180(),
+					4 => img.flipv(),
+					5 => img.rotate90().fliph(),
+					6 => img.rotate90(),
+					7 => img.rotate270().fliph(),
+					8 => img.rotate270(),
 					_ => img,
 				};
 			}
@@ -586,7 +582,7 @@ impl<'a> Job<'a> {
 				libvips_dep::decode(src, max_decode_pixels)
 			});
 			return match decoded {
-				Ok(img) => self.response_img(img),
+				Ok(img) => self.response_img(img, None),
 				Err(error) => Err(ProcessError::coded(
 					ProcessErrorKind::Decode,
 					format!("VIPS Error:{error}"),
@@ -603,11 +599,15 @@ impl<'a> Job<'a> {
 				}
 			}
 		}
+		let icc = match self.codec {
+			Ok(codec) => crate::color::extract_raster_icc(self.src, codec),
+			Err(_) => None,
+		};
 		if self.opts.r#static {
-			return self.encode_single();
+			return self.encode_single(icc);
 		}
 		if self.opts.badge {
-			return self.encode_single();
+			return self.encode_single(icc);
 		}
 		let codec = match &self.codec {
 			Ok(codec) => *codec,
@@ -631,21 +631,27 @@ impl<'a> Job<'a> {
 		};
 		match codec {
 			image::ImageFormat::Jpeg => {
+				// CMYK の ICC プロファイル付き JPEG は、encode_single の専用経路で変換する。
+				// lossless 指定時も encode_single で読む。turbojpeg はグレースケールも
+				// RGB に展開するため、色空間とプロファイルを保てないため。
+				if self.opts.lossless || icc.as_deref().is_some_and(crate::color::is_cmyk_profile) {
+					return self.encode_single(icc);
+				}
 				let src = self.src;
 				let img: Result<image::RgbImage, _> =
 					timed(&mut self.stats.decode, || turbojpeg::decompress_image(src));
 				match img {
-					Ok(img) => self.response_img(DynamicImage::ImageRgb8(img)),
-					Err(_) => self.encode_single(),
+					Ok(img) => self.response_img(DynamicImage::ImageRgb8(img), icc),
+					Err(_) => self.encode_single(icc),
 				}
 			}
 			image::ImageFormat::Png => {
 				let decoder = match image::codecs::png::PngDecoder::new(Cursor::new(self.src)) {
 					Ok(decoder) => decoder,
-					Err(_) => return self.encode_single(),
+					Err(_) => return self.encode_single(icc),
 				};
 				if !decoder.is_apng().unwrap_or(false) {
-					return self.encode_single();
+					return self.encode_single(icc);
 				}
 				if let Err(e) = png_apng_within_budget(self.src, max_decode_pixels) {
 					return Err(budget_error(&e, format!("ApngAnim {}", e), "ApngAnim"));
@@ -667,14 +673,14 @@ impl<'a> Job<'a> {
 				let decode_bytes = normalized.as_deref().unwrap_or(self.src);
 				let decoder = match image::codecs::png::PngDecoder::new(Cursor::new(decode_bytes)) {
 					Ok(decoder) => decoder,
-					Err(_) => return self.encode_single(),
+					Err(_) => return self.encode_single(icc),
 				};
 				match decoder.apng() {
 					Ok(frames) => {
 						let loop_count = 0; //TODO 現在ループ回数を取得するAPIが無いため無限ループ
-						self.encode_anim(frames.into_frames(), loop_count)
+						self.encode_anim(frames.into_frames(), loop_count, icc)
 					}
-					Err(_) => self.encode_single(),
+					Err(_) => self.encode_single(icc),
 				}
 			}
 			image::ImageFormat::Gif => {
@@ -684,15 +690,15 @@ impl<'a> Job<'a> {
 				match image::codecs::gif::GifDecoder::new(Cursor::new(self.src)) {
 					Ok(a) => {
 						let loop_count = 0; //TODO 現在ループ回数を取得するAPIが無いため無限ループ
-						self.encode_anim(a.into_frames(), loop_count)
+						self.encode_anim(a.into_frames(), loop_count, icc)
 					}
-					Err(_) => self.encode_single(),
+					Err(_) => self.encode_single(icc),
 				}
 			}
 			image::ImageFormat::WebP => {
 				let a = match image::codecs::webp::WebPDecoder::new(Cursor::new(self.src)) {
 					Ok(a) => a,
-					Err(_) => return self.encode_single(),
+					Err(_) => return self.encode_single(icc),
 				};
 				if a.has_animation() {
 					if let Err(e) = webp_animation_within_budget(self.src, max_decode_pixels) {
@@ -737,17 +743,17 @@ impl<'a> Job<'a> {
 							frames.push(Ok(frame));
 						}
 						let frames = image::Frames::new(Box::new(frames.into_iter()));
-						self.encode_anim(frames, dec.loop_count)
+						self.encode_anim(frames, dec.loop_count, icc)
 					} else {
-						self.encode_anim(a.into_frames(), 0)
+						self.encode_anim(a.into_frames(), 0, icc)
 					}
 				} else {
-					self.encode_single()
+					self.encode_single(icc)
 				}
 			}
 			#[cfg(feature = "avif-decoder")]
 			image::ImageFormat::Avif => self.encode_avif_seq(),
-			_ => self.encode_single(),
+			_ => self.encode_single(icc),
 		}
 	}
 
@@ -769,7 +775,7 @@ impl<'a> Job<'a> {
 				.unwrap_or_else(Err)
 		});
 		match img {
-			Ok(img) => self.response_img(img),
+			Ok(img) => self.response_img(img, None),
 			Err(e) => Err(ProcessError::coded(
 				ProcessErrorKind::Decode,
 				format!("Jpeg2000 Error:{:?}", e),
@@ -815,7 +821,7 @@ impl<'a> Job<'a> {
 			decode_jxr(src, max_decode_pixels)
 		});
 		match decoded {
-			Ok(Ok(img)) => self.response_img(img),
+			Ok(Ok(img)) => self.response_img(img, None),
 			Ok(Err(e)) => {
 				let kind = if e.starts_with("DecodeDimensions") {
 					ProcessErrorKind::DecodeLimit
@@ -874,7 +880,7 @@ impl<'a> Job<'a> {
 				));
 			}
 		};
-		self.response_img(img)
+		self.response_img(img, None)
 	}
 
 	fn encode_pdf(&mut self) -> Output {
@@ -923,7 +929,7 @@ impl<'a> Job<'a> {
 		let img = timed(&mut self.stats.decode, || decode_pdf(src));
 
 		match img {
-			Ok(img) => self.response_img(img),
+			Ok(img) => self.response_img(img, None),
 			Err(e) => Err(ProcessError::coded(
 				ProcessErrorKind::Decode,
 				format!("PDF Error:{:?}", e),
@@ -940,11 +946,19 @@ impl<'a> Job<'a> {
 		});
 		let mut image = image.map_err(jxl_error)?;
 
-		if image.pixel_format().has_black() {
+		let has_black = image.pixel_format().has_black();
+		if has_black || !self.opts.lossless {
 			image.request_color_encoding(jxl_oxide::EnumColourEncoding::srgb(
 				jxl_oxide::RenderingIntent::Relative,
 			));
 		}
+		// 可逆出力では色変換せず、レンダリング結果を説明する ICC プロファイルを
+		// そのまま転送する。CMYK (has_black) は WebP で表現できないため変換する。
+		let icc = if self.opts.lossless && !has_black {
+			Some(image.rendered_icc())
+		} else {
+			None
+		};
 
 		let (width, height) = (image.width(), image.height());
 		if !dimensions_allowed_for(max_decode_pixels, width as u64, height as u64) {
@@ -971,7 +985,7 @@ impl<'a> Job<'a> {
 					"JpegXLUnsupportedPixelFormat",
 				)
 			})?;
-			return self.response_img(img);
+			return self.response_img(img, icc);
 		}
 
 		let canvas_pixels = (width as u64).saturating_mul(height as u64);
@@ -1035,7 +1049,7 @@ impl<'a> Job<'a> {
 		}
 
 		let frames = image::Frames::new(Box::new(collected.into_iter()));
-		self.encode_anim(frames, loop_count)
+		self.encode_anim(frames, loop_count, icc)
 	}
 
 	#[cfg(feature = "avif-decoder")]
@@ -1057,8 +1071,9 @@ impl<'a> Job<'a> {
 				let decoded = timed(&mut self.stats.decode, || {
 					image::load_from_memory_with_format(src, image::ImageFormat::Avif)
 				});
+				let icc = crate::color::extract_raster_icc(src, image::ImageFormat::Avif);
 				return match decoded {
-					Ok(img) => self.response_img(img),
+					Ok(img) => self.response_img(img, icc),
 					Err(error) => Err(ProcessError::coded(
 						ProcessErrorKind::Decode,
 						format!("DecodeError_{:?}", error),
@@ -1082,14 +1097,14 @@ impl<'a> Job<'a> {
 					"AvifError",
 				));
 			};
-			return self.response_img(DynamicImage::ImageRgba8(frame.image));
+			return self.response_img(DynamicImage::ImageRgba8(frame.image), None);
 		}
 		let frames = seq.frames.into_iter().map(|frame| {
 			let delay =
 				image::Delay::from_saturating_duration(Duration::from_millis(frame.duration_ms));
 			Ok(image::Frame::from_parts(frame.image, 0, 0, delay))
 		});
-		self.encode_anim(image::Frames::new(Box::new(frames)), 0)
+		self.encode_anim(image::Frames::new(Box::new(frames)), 0, None)
 	}
 
 	fn encode_mng(&mut self) -> Output {
@@ -1116,7 +1131,7 @@ impl<'a> Job<'a> {
 		};
 		if first_frame_only || anim.frames.len() == 1 {
 			if let Some(frame) = anim.frames.into_iter().next() {
-				return self.response_img(DynamicImage::ImageRgba8(frame.into_buffer()));
+				return self.response_img(DynamicImage::ImageRgba8(frame.into_buffer()), None);
 			}
 			return Err(ProcessError::coded(
 				ProcessErrorKind::Decode,
@@ -1126,17 +1141,36 @@ impl<'a> Job<'a> {
 		}
 		let loop_count = anim.loop_count;
 		let frames = image::Frames::new(Box::new(anim.frames.into_iter().map(Ok)));
-		self.encode_anim(frames, loop_count)
+		self.encode_anim(frames, loop_count, None)
 	}
 
-	pub(crate) fn encode_anim(&mut self, frames: image::Frames, loop_count: u32) -> Output {
+	pub(crate) fn encode_anim(
+		&mut self,
+		frames: image::Frames,
+		loop_count: u32,
+		icc: Option<Vec<u8>>,
+	) -> Output {
 		let start = Instant::now();
-		let result = self.encode_anim_inner(frames, loop_count);
+		let result = self.encode_anim_inner(frames, loop_count, icc);
 		self.stats.encode += start.elapsed();
 		result
 	}
 
-	fn encode_anim_inner(&mut self, frames: image::Frames, loop_count: u32) -> Output {
+	fn encode_anim_inner(
+		&mut self,
+		frames: image::Frames,
+		loop_count: u32,
+		icc: Option<Vec<u8>>,
+	) -> Output {
+		// アニメーションは RGBA フレームへ展開されるため、Gray ICC を
+		// そのまま RGB WebP に転送できない。sRGB 化した画素を可逆圧縮する。
+		let mut icc = icc;
+		let gray_icc =
+			if self.opts.lossless && icc.as_deref().is_some_and(crate::color::is_gray_profile) {
+				icc.take()
+			} else {
+				None
+			};
 		// AVIF は image crate 0.25 でアニメーションエンコード未対応のため、
 		// アニメーション入力は WebP アニメーションで出力する。
 		let conf = webp_config(self.opts, self.cfg);
@@ -1158,6 +1192,26 @@ impl<'a> Job<'a> {
 					let start = timestamp;
 					timestamp += Duration::from(frame.delay()).as_millis() as i32;
 					let img = DynamicImage::ImageRgba8(frame.into_buffer());
+					let img = match gray_icc.as_deref() {
+						Some(profile) => {
+							crate::color::convert_to_srgb(img, profile).map_err(|_| {
+								ProcessError::new(
+									ProcessErrorKind::Decode,
+									"Gray ICC to sRGB conversion failed",
+								)
+							})?
+						}
+						None => img,
+					};
+					let img = if !self.opts.lossless {
+						match icc.as_deref() {
+							Some(profile) => crate::color::convert_to_srgb(img, profile)
+								.unwrap_or_else(|img| img),
+							None => img,
+						}
+					} else {
+						img
+					};
 					let img = resize(img, self.opts, self.cfg).ok_or_else(resize_error)?;
 					if let Some(size) = size {
 						if size.0 == img.width() && size.1 == img.height() {
@@ -1204,8 +1258,18 @@ impl<'a> Job<'a> {
 				"NoAvailableFrames",
 			));
 		};
-		let mut buf = encoder.unwrap().encode();
+		let mut buf = encoder.unwrap().encode().to_vec();
 		set_last_anmf_duration(&mut buf, timestamp.max(0) as u32);
+		if self.opts.lossless {
+			if let Some(profile) = icc.as_deref() {
+				buf = crate::color::embed_webp_icc(&buf, profile).ok_or_else(|| {
+					ProcessError::new(
+						ProcessErrorKind::Unsupported,
+						"Cannot preserve ICC profile in RGB WebP output",
+					)
+				})?;
+			}
+		}
 		self.stats.anim = Some(AnimStats {
 			frames: available_frames,
 			in_bytes: self.src.len(),
@@ -1218,10 +1282,22 @@ impl<'a> Job<'a> {
 			"encode_anim"
 		);
 		let warning = err.map(|e| format!("WebPAnimEncodeError:{:?}", e));
-		Ok(Encoded::new(buf.to_vec(), "image/webp", ".webp", warning))
+		Ok(Encoded::new(buf, "image/webp", ".webp", warning))
 	}
 
-	fn encode_single(&mut self) -> Output {
+	fn encode_single(&mut self, icc: Option<Vec<u8>>) -> Output {
+		// ICC プロファイルが CMYK の JPEG は、image crate（zune-jpeg）が CMYK 生データを
+		// 返さないため専用経路でデコード・変換する。
+		if let (Ok(image::ImageFormat::Jpeg), Some(profile)) = (&self.codec, icc.as_deref()) {
+			if crate::color::is_cmyk_profile(profile) {
+				let src = self.src;
+				let cfg = self.cfg;
+				let img = timed(&mut self.stats.decode, || {
+					decode_cmyk_jpeg(src, profile, cfg)
+				})?;
+				return self.response_img(img, None);
+			}
+		}
 		let src = self.src;
 		let codec = &self.codec;
 		let max_decode_pixels = self.cfg.max_decode_pixels;
@@ -1254,7 +1330,7 @@ impl<'a> Job<'a> {
 			}
 		})?;
 		match img {
-			Ok(img) => self.response_img(img),
+			Ok(img) => self.response_img(img, icc),
 			Err(e) => Err(ProcessError::coded(
 				ProcessErrorKind::Decode,
 				format!("DecodeError_{}", e),
@@ -1263,26 +1339,44 @@ impl<'a> Job<'a> {
 		}
 	}
 
-	pub(crate) fn response_img(&mut self, img: DynamicImage) -> Output {
+	pub(crate) fn response_img(&mut self, img: DynamicImage, icc: Option<Vec<u8>>) -> Output {
 		let start = Instant::now();
-		let result = self.response_img_inner(img);
+		let result = self.response_img_inner(img, icc);
 		self.stats.encode += start.elapsed();
 		result
 	}
 
-	fn response_img_inner(&mut self, img: DynamicImage) -> Output {
+	fn response_img_inner(&mut self, img: DynamicImage, icc: Option<Vec<u8>>) -> Output {
 		let img = match self.codec {
 			Ok(image::ImageFormat::Jpeg) | Ok(image::ImageFormat::Tiff) => {
 				exif_rotate(self.src, img)
 			}
 			_ => img,
 		};
+		// 非可逆出力では ICC プロファイルの色空間から sRGB へ変換する。
+		// 可逆出力ではピクセルを変更せず、プロファイルを出力側へ転送する。
+		let img = if !self.opts.lossless {
+			match icc.as_deref() {
+				Some(profile) => {
+					crate::color::convert_to_srgb(img, profile).unwrap_or_else(|img| img)
+				}
+				None => img,
+			}
+		} else {
+			img
+		};
 		// lossless 指定時、WebP 可逆圧縮でネイティブに表現できない入力
 		// (16bit 画像など) は PNG で出力し、ビット深度を維持する。
 		if self.opts.lossless && !self.opts.badge && !is_webp_lossless_compatible(&img) {
 			let img = resize_lossless(img, self.opts, self.cfg).ok_or_else(resize_error)?;
 			let mut buf = vec![];
-			return match img.write_to(&mut Cursor::new(&mut buf), image::ImageFormat::Png) {
+			let mut encoder = image::codecs::png::PngEncoder::new(&mut buf);
+			if let Some(profile) = icc.as_deref() {
+				encoder.set_icc_profile(profile.to_vec()).map_err(|e| {
+					ProcessError::new(ProcessErrorKind::Encode, format!("png icc {:?}", e))
+				})?;
+			}
+			return match img.write_with_encoder(encoder) {
 				Ok(_) => Ok(Encoded::new(buf, "image/png", ".png", None)),
 				Err(e) => Err(encode_error(e)),
 			};
@@ -1309,13 +1403,19 @@ impl<'a> Job<'a> {
 				let height = rgba.height();
 				let encoder = webp::Encoder::from_rgba(rgba.as_raw(), width, height);
 				let config = webp_config(self.opts, self.cfg);
-				return match encoder.encode_advanced(&config) {
-					Ok(mem) => {
-						buf.extend_from_slice(&mem);
-						Ok(Encoded::new(buf, "image/webp", ".webp", None))
+				let mem = encoder.encode_advanced(&config).map_err(encode_error)?;
+				buf.extend_from_slice(&mem);
+				if self.opts.lossless {
+					if let Some(profile) = icc.as_deref() {
+						buf = crate::color::embed_webp_icc(&buf, profile).ok_or_else(|| {
+							ProcessError::new(
+								ProcessErrorKind::Unsupported,
+								"Cannot preserve ICC profile in RGB WebP output",
+							)
+						})?;
 					}
-					Err(e) => Err(encode_error(e)),
-				};
+				}
+				return Ok(Encoded::new(buf, "image/webp", ".webp", None));
 			} else {
 				let quality = self.opts.jpeg_quality.unwrap_or(self.cfg.jpeg_quality);
 				return match turbojpeg::compress_image(&rgba, quality, turbojpeg::Subsamp::Sub2x2) {
@@ -1332,6 +1432,157 @@ impl<'a> Job<'a> {
 			Err(e) => Err(encode_error(e)),
 		}
 	}
+}
+
+/// JPEG の APP14 マーカーから Adobe transform 値を取得する。
+/// APP14 がなければ None、SOS/EOI に達するか壊れている場合も None を返す。
+fn cmyk_jpeg_adobe_transform(src: &[u8]) -> Option<u8> {
+	if !src.starts_with(&[0xff, 0xd8]) {
+		return None;
+	}
+	let mut off = 2usize;
+	loop {
+		if *src.get(off)? != 0xff {
+			return None;
+		}
+		while *src.get(off)? == 0xff {
+			off += 1;
+		}
+		let marker = *src.get(off)?;
+		off += 1;
+		match marker {
+			0xda | 0xd9 => return None,
+			0x01 | 0xd0..=0xd8 => continue,
+			0x00 => return None,
+			_ => {}
+		}
+		let len = u16::from_be_bytes([*src.get(off)?, *src.get(off + 1)?]) as usize;
+		if len < 2 {
+			return None;
+		}
+		let end = off.checked_add(len)?;
+		let data = src.get(off + 2..end)?;
+		if marker == 0xee && data.len() >= 12 && data.starts_with(b"Adobe") {
+			return Some(data[11]);
+		}
+		off = end;
+	}
+}
+
+/// CMYK ICC プロファイル付き JPEG をデコードし、sRGB の RgbImage に変換する。
+fn decode_cmyk_jpeg(
+	src: &[u8],
+	icc: &[u8],
+	cfg: &ProcessorConfig,
+) -> Result<DynamicImage, ProcessError> {
+	let input = lcms2::Profile::new_icc(icc).map_err(|e| {
+		ProcessError::new(
+			ProcessErrorKind::Decode,
+			format!("JPEG ICC profile: {:?}", e),
+		)
+	})?;
+	if input.color_space() != lcms2::ColorSpaceSignature::CmykData {
+		return Err(ProcessError::new(
+			ProcessErrorKind::Decode,
+			"JPEG ICC profile is not CMYK",
+		));
+	}
+
+	let adobe = cmyk_jpeg_adobe_transform(src);
+	// YCCK (=2) は CMYK の符号化形式であり、CMYK ICC と併用できる。
+	// jpeg-decoder が CMYK に戻すため、そのまま後続の色変換に渡す。
+	if matches!(adobe, Some(1)) {
+		return Err(ProcessError::new(
+			ProcessErrorKind::Decode,
+			"Unsupported Adobe color transform for CMYK ICC JPEG",
+		));
+	}
+
+	let mut decoder = jpeg_decoder::Decoder::new(Cursor::new(src));
+	decoder.read_info().map_err(|e| {
+		ProcessError::new(
+			ProcessErrorKind::Decode,
+			format!("CMYK JPEG header: {:?}", e),
+		)
+	})?;
+	let info = decoder
+		.info()
+		.ok_or_else(|| ProcessError::new(ProcessErrorKind::Decode, "Missing CMYK JPEG metadata"))?;
+	if info.pixel_format != jpeg_decoder::PixelFormat::CMYK32 {
+		return Err(ProcessError::new(
+			ProcessErrorKind::Decode,
+			"CMYK ICC attached to a non-CMYK JPEG",
+		));
+	}
+
+	let (width, height) = (u32::from(info.width), u32::from(info.height));
+	if !dimensions_allowed_for(cfg.max_decode_pixels, width as u64, height as u64) {
+		return Err(ProcessError::new(
+			ProcessErrorKind::DecodeLimit,
+			format!("DecodeDimensions {}x{} over limit", width, height),
+		));
+	}
+
+	let pixels = (width as usize)
+		.checked_mul(height as usize)
+		.ok_or_else(|| {
+			ProcessError::new(ProcessErrorKind::DecodeLimit, "CMYK JPEG size overflow")
+		})?;
+	let expected = pixels.checked_mul(4).ok_or_else(|| {
+		ProcessError::new(ProcessErrorKind::DecodeLimit, "CMYK JPEG size overflow")
+	})?;
+	decoder.set_max_decoding_buffer_size(expected);
+
+	// jpeg-decoder 0.3.2 は CMYK を反転し、YCCK は K を反転して返す。
+	let mut cmyk = decoder.decode().map_err(|e| {
+		ProcessError::new(
+			ProcessErrorKind::Decode,
+			format!("CMYK JPEG decode: {:?}", e),
+		)
+	})?;
+	if cmyk.len() != expected {
+		return Err(ProcessError::new(
+			ProcessErrorKind::Decode,
+			"Invalid CMYK buffer size",
+		));
+	}
+	// Adobe CMYK / YCCK では上のデコーダ出力をそのまま使う。
+	// APP14 のない通常 CMYK では、デコーダによる反転を戻す。
+	if adobe.is_none() {
+		for value in &mut cmyk {
+			*value = 255 - *value;
+		}
+	}
+
+	let srgb = lcms2::Profile::new_srgb();
+	let transform: lcms2::Transform<[u8; 4], [u8; 3]> = lcms2::Transform::new(
+		&input,
+		lcms2::PixelFormat::CMYK_8,
+		&srgb,
+		lcms2::PixelFormat::RGB_8,
+		lcms2::Intent::Perceptual,
+	)
+	.map_err(|e| {
+		ProcessError::new(
+			ProcessErrorKind::Decode,
+			format!("CMYK ICC transform: {:?}", e),
+		)
+	})?;
+
+	let mut rgb = image::RgbImage::new(width, height);
+	let mut row_in = vec![[0u8; 4]; width as usize];
+	let mut row_out = vec![[0u8; 3]; width as usize];
+	for (y, row) in cmyk.chunks_exact(width as usize * 4).enumerate() {
+		for (pixel, bytes) in row_in.iter_mut().zip(row.chunks_exact(4)) {
+			pixel.copy_from_slice(bytes);
+		}
+		transform.transform_pixels(&row_in, &mut row_out);
+		for (x, pixel) in row_out.iter().enumerate() {
+			rgb.put_pixel(x as u32, y as u32, image::Rgb(*pixel));
+		}
+	}
+
+	Ok(DynamicImage::ImageRgb8(rgb))
 }
 
 /// badge の輝度ヒストグラムのエントロピー。ほぼ単色の画像は値が小さくなる。
@@ -1838,7 +2089,7 @@ mod tests {
 		let frames = image::Frames::new(Box::new(frames.into_iter()));
 		let (cfg, opts) = test_config(1_000_000);
 		let mut job = Job::new(&[], &opts, &cfg, Err(None));
-		assert!(job.encode_anim(frames, 0).is_ok());
+		assert!(job.encode_anim(frames, 0, None).is_ok());
 	}
 	#[test]
 	fn encode_anim_rejects_over_frame_limit() {
@@ -1848,7 +2099,7 @@ mod tests {
 		let frames = image::Frames::new(Box::new(frames.into_iter()));
 		let (cfg, opts) = test_config(1_000_000);
 		let mut job = Job::new(&[], &opts, &cfg, Err(None));
-		let err = job.encode_anim(frames, 0).unwrap_err();
+		let err = job.encode_anim(frames, 0, None).unwrap_err();
 		assert_eq!(err.kind, ProcessErrorKind::DecodeLimit);
 		assert!(
 			err.message
@@ -1880,7 +2131,7 @@ mod tests {
 		let frames = image::Frames::new(Box::new(frames.into_iter()));
 		let (cfg, opts) = test_config(1_000_000);
 		let mut job = Job::new(&[], &opts, &cfg, Err(None));
-		let encoded = job.encode_anim(frames, 0).unwrap();
+		let encoded = job.encode_anim(frames, 0, None).unwrap();
 		anmf_durations(&encoded.bytes)
 	}
 	#[test]
@@ -1894,5 +2145,49 @@ mod tests {
 		// 最終フレームの表示時間が0msでも平均尺で上書きされずに0msのまま出力される。
 		let delays = [100, 800, 0];
 		assert_eq!(encode_anim_durations(&delays), delays);
+	}
+
+	fn tiff_with_orientation(img: &image::GrayImage, orientation: u16) -> Vec<u8> {
+		let width = img.width();
+		let height = img.height();
+		let strip_byte_counts = (width * height) as usize;
+		let ifd_size = 2 + 10 * 12 + 4;
+		let data_offset = 8 + ifd_size;
+		let mut out = Vec::new();
+		out.extend_from_slice(b"II");
+		out.extend_from_slice(&42u16.to_le_bytes());
+		out.extend_from_slice(&8u32.to_le_bytes());
+		out.extend_from_slice(&10u16.to_le_bytes());
+		let entries = [
+			(256u16, 3u16, 1u32, width as u32),             // ImageWidth
+			(257u16, 3u16, 1u32, height as u32),            // ImageLength
+			(258u16, 3u16, 1u32, 8u32),                     // BitsPerSample
+			(259u16, 3u16, 1u32, 1u32),                     // Compression
+			(262u16, 3u16, 1u32, 1u32),                     // PhotometricInterpretation
+			(273u16, 4u16, 1u32, data_offset as u32),       // StripOffsets
+			(274u16, 3u16, 1u32, orientation as u32),       // Orientation
+			(277u16, 3u16, 1u32, 1u32),                     // SamplesPerPixel
+			(278u16, 4u16, 1u32, height as u32),            // RowsPerStrip
+			(279u16, 4u16, 1u32, strip_byte_counts as u32), // StripByteCounts
+		];
+		for (tag, typ, count, value) in entries {
+			out.extend_from_slice(&tag.to_le_bytes());
+			out.extend_from_slice(&typ.to_le_bytes());
+			out.extend_from_slice(&count.to_le_bytes());
+			out.extend_from_slice(&value.to_le_bytes());
+		}
+		out.extend_from_slice(&0u32.to_le_bytes());
+		out.extend_from_slice(img.as_raw());
+		out
+	}
+
+	#[test]
+	fn exif_rotate_preserves_gray_pixels() {
+		let img = image::GrayImage::from_pixel(8, 8, image::Luma([123]));
+		let src = tiff_with_orientation(&img, 6);
+		let rotated = exif_rotate(&src, DynamicImage::ImageLuma8(img.clone()));
+		assert!(matches!(rotated, DynamicImage::ImageLuma8(_)));
+		// Orientation=6 (rotate90) swaps width and height.
+		assert_eq!(rotated.dimensions(), (8, 8));
 	}
 }
