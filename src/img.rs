@@ -92,6 +92,17 @@ fn le24(bytes: &[u8]) -> u32 {
 
 pub(crate) const ANIMATION_FRAMES_LIMIT: u64 = 1000;
 
+/// `AnimationDecoder::loop_count()` を WebP の `ANIM` チャンクの loop_count に変換する。
+/// WebP は 0 が無限ループ。APNG の `num_plays` / GIF の repeat はそのまま渡す
+/// (gif2webp や MNG/JXL 経路と同じ扱い)。仕様上の「ループ回数」の解釈差で
+/// 再生回数が ±1 ずれる可能性はあるが、0 を無限として扱う点は共通。
+fn webp_loop_count(loop_count: image::metadata::LoopCount) -> u32 {
+	match loop_count {
+		image::metadata::LoopCount::Infinite => 0,
+		image::metadata::LoopCount::Finite(n) => n.get(),
+	}
+}
+
 fn webp_animation_within_budget(data: &[u8], max_decode_pixels: u64) -> Result<(), String> {
 	if data.len() < 12 || &data[0..4] != b"RIFF" || &data[8..12] != b"WEBP" {
 		return Ok(());
@@ -677,7 +688,7 @@ impl<'a> Job<'a> {
 				};
 				match decoder.apng() {
 					Ok(frames) => {
-						let loop_count = 0; //TODO 現在ループ回数を取得するAPIが無いため無限ループ
+						let loop_count = webp_loop_count(frames.loop_count());
 						self.encode_anim(frames.into_frames(), loop_count, icc)
 					}
 					Err(_) => self.encode_single(icc),
@@ -689,7 +700,7 @@ impl<'a> Job<'a> {
 				}
 				match image::codecs::gif::GifDecoder::new(Cursor::new(self.src)) {
 					Ok(a) => {
-						let loop_count = 0; //TODO 現在ループ回数を取得するAPIが無いため無限ループ
+						let loop_count = webp_loop_count(a.loop_count());
 						self.encode_anim(a.into_frames(), loop_count, icc)
 					}
 					Err(_) => self.encode_single(icc),
@@ -745,7 +756,8 @@ impl<'a> Job<'a> {
 						let frames = image::Frames::new(Box::new(frames.into_iter()));
 						self.encode_anim(frames, dec.loop_count, icc)
 					} else {
-						self.encode_anim(a.into_frames(), 0, icc)
+						let loop_count = webp_loop_count(a.loop_count());
+						self.encode_anim(a.into_frames(), loop_count, icc)
 					}
 				} else {
 					self.encode_single(icc)
@@ -1224,7 +1236,9 @@ impl<'a> Job<'a> {
 						encoder = Some({
 							let mut encoder =
 								webp::AnimEncoder::new(img.width(), img.height(), &conf);
-							encoder.set_loop_count(loop_count.try_into().unwrap_or_default());
+							// WebP の loop_count は u16。範囲外は libwebp が拒否して
+							// AnimEncoder::encode() が panic するため、ここで飽和させる。
+							encoder.set_loop_count(loop_count.min(u16::MAX as u32) as i32);
 							encoder
 						});
 					}
@@ -2145,6 +2159,107 @@ mod tests {
 		// 最終フレームの表示時間が0msでも平均尺で上書きされずに0msのまま出力される。
 		let delays = [100, 800, 0];
 		assert_eq!(encode_anim_durations(&delays), delays);
+	}
+
+	/// 出力 WebP の ANIM チャンクから loop_count を読む。
+	/// payload は背景色4バイト + loop_count(u16 LE) の計6バイト。
+	fn webp_anim_loop_count(buf: &[u8]) -> u32 {
+		assert_eq!(&buf[0..4], b"RIFF");
+		assert_eq!(&buf[8..12], b"WEBP");
+		let mut pos = 12;
+		while pos + 8 <= buf.len() {
+			let size = u32::from_le_bytes(buf[pos + 4..pos + 8].try_into().unwrap()) as usize;
+			if &buf[pos..pos + 4] == b"ANIM" {
+				let payload = &buf[pos + 8..pos + 8 + size];
+				assert!(payload.len() >= 6, "short ANIM payload");
+				return u16::from_le_bytes([payload[4], payload[5]]) as u32;
+			}
+			pos += 8 + size + (size & 1);
+		}
+		panic!("ANIM chunk not found");
+	}
+
+	/// encode_img で処理する (上流の encode_raster に相当)。
+	fn encode_raster(src: &[u8], codec: image::ImageFormat) -> Encoded {
+		let (cfg, opts) = test_config(1_000_000);
+		let mut job = Job::new(src, &opts, &cfg, Ok(codec));
+		job.encode_img().unwrap()
+	}
+
+	fn build_apng_with_plays(num_plays: u32) -> Vec<u8> {
+		let mut out = Vec::new();
+		{
+			let mut enc = png::Encoder::new(std::io::Cursor::new(&mut out), 2, 2);
+			enc.set_color(png::ColorType::Rgba);
+			enc.set_depth(png::BitDepth::Eight);
+			enc.set_animated(2, num_plays).unwrap();
+			let mut writer = enc.write_header().unwrap();
+			writer.set_frame_delay(1, 10).unwrap();
+			writer
+				.write_image_data(&[255, 0, 0, 255].repeat(4))
+				.unwrap();
+			writer.set_frame_delay(1, 10).unwrap();
+			writer
+				.write_image_data(&[0, 255, 0, 255].repeat(4))
+				.unwrap();
+			writer.finish().unwrap();
+		}
+		out
+	}
+
+	#[test]
+	fn apng_finite_loop_count_is_preserved() {
+		let src = build_apng_with_plays(3);
+		let resp = encode_raster(&src, image::ImageFormat::Png);
+		assert_eq!(webp_anim_loop_count(&resp.bytes), 3);
+	}
+
+	#[test]
+	fn apng_infinite_loop_count_stays_infinite() {
+		let src = build_apng_with_plays(0);
+		let resp = encode_raster(&src, image::ImageFormat::Png);
+		assert_eq!(webp_anim_loop_count(&resp.bytes), 0);
+	}
+
+	fn build_gif_with_repeat(repeat: image::codecs::gif::Repeat) -> Vec<u8> {
+		let mut out = Vec::new();
+		{
+			let mut enc = image::codecs::gif::GifEncoder::new(&mut out);
+			enc.set_repeat(repeat).unwrap();
+			for color in [[255, 0, 0, 255], [0, 255, 0, 255]] {
+				let img = image::RgbaImage::from_pixel(2, 2, image::Rgba(color));
+				let frame = image::Frame::from_parts(
+					img,
+					0,
+					0,
+					image::Delay::from_saturating_duration(Duration::from_millis(10)),
+				);
+				enc.encode_frame(frame).unwrap();
+			}
+		}
+		out
+	}
+
+	#[test]
+	fn gif_finite_loop_count_is_preserved() {
+		let src = build_gif_with_repeat(image::codecs::gif::Repeat::Finite(3));
+		let resp = encode_raster(&src, image::ImageFormat::Gif);
+		assert_eq!(webp_anim_loop_count(&resp.bytes), 3);
+	}
+
+	#[test]
+	fn gif_infinite_loop_count_stays_infinite() {
+		let src = build_gif_with_repeat(image::codecs::gif::Repeat::Infinite);
+		let resp = encode_raster(&src, image::ImageFormat::Gif);
+		assert_eq!(webp_anim_loop_count(&resp.bytes), 0);
+	}
+
+	#[test]
+	fn apng_loop_count_over_webp_limit_is_clamped() {
+		// WebP の loop_count は u16 のため、libwebp が拒否して panic しないこと。
+		let src = build_apng_with_plays(u16::MAX as u32 + 1);
+		let resp = encode_raster(&src, image::ImageFormat::Png);
+		assert_eq!(webp_anim_loop_count(&resp.bytes), u16::MAX as u32);
 	}
 
 	fn tiff_with_orientation(img: &image::GrayImage, orientation: u16) -> Vec<u8> {
