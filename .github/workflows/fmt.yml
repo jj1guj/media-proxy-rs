@@ -2,9 +2,9 @@ name: cargo fmt check
 
 on:
   pull_request:
-    branches: [ "main" ]
+    branches: [ "jj1guj_develop" ]
   push:
-    branches: [ "main" ]
+    branches: [ "jj1guj_develop" ]
 
 jobs:
   fmt:
