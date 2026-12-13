@@ -64,6 +64,8 @@ npmへの公開は当面行わず、CIでのビルドとテストのみ行いま
 
 - `linux-x64-gnu` (glibc 2.28 以上)
 - `linux-arm64-gnu` (glibc 2.28 以上)
+- `linux-x64-musl` (Alpine など)
+- `linux-arm64-musl` (Alpine など)
 
 配布用のバイナリのため、`vips`・`heic` featureは含めません(VIPSネイティブ形式・HEICは読み込めません)
 
