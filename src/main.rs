@@ -7150,6 +7150,7 @@ impl RequestContext {
 				.and_then(|v| v.to_str().ok())
 				.map(str::to_owned),
 			accept_avif: self.is_accept_avif,
+			..Default::default()
 		}
 	}
 	fn image_size_hint(&self) -> (u32, u32) {

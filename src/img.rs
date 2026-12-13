@@ -412,22 +412,63 @@ fn jxl_error(e: impl std::fmt::Debug) -> ProcessError {
 
 pub(crate) fn image_size_hint(opts: &ProcessOptions, cfg: &ProcessorConfig) -> (u32, u32) {
 	const WEBP_MAX_DIMENSION: u32 = 16383;
-	if opts.badge {
-		return (96, 96);
+	let (mut width, mut height) = if opts.emoji {
+		(WEBP_MAX_DIMENSION, 128)
+	} else if opts.avatar {
+		(WEBP_MAX_DIMENSION, 320)
+	} else if opts.r#static {
+		(498, 422)
+	} else if opts.preview {
+		(200, 200)
+	} else if opts.badge {
+		(96, 96)
+	} else {
+		(cfg.max_pixels, cfg.max_pixels)
+	};
+	if let Some(w) = opts.width {
+		width = w;
 	}
-	if opts.r#static {
-		return (498, 422);
+	if let Some(h) = opts.height {
+		height = h;
 	}
-	if opts.emoji {
-		return (WEBP_MAX_DIMENSION, 128);
+	(width, height)
+}
+
+/// WebP 可逆圧縮がネイティブに扱える形式かを判定する。
+/// WebP 可逆圧縮は 8bit RGB/RGBA のみをサポートしている。
+fn is_webp_lossless_compatible(img: &DynamicImage) -> bool {
+	matches!(
+		img,
+		DynamicImage::ImageRgb8(_) | DynamicImage::ImageRgba8(_)
+	)
+}
+
+/// ビット深度や色空間を維持したままリサイズする。
+/// WebP 可逆圧縮に対応していない入力を PNG で出力する際に使う。
+fn resize_lossless(
+	img: DynamicImage,
+	opts: &ProcessOptions,
+	cfg: &ProcessorConfig,
+) -> Option<DynamicImage> {
+	let (width, height) = image_size_hint(opts, cfg);
+	let max_width = width.min(img.width());
+	let max_height = height.min(img.height());
+	if img.dimensions() == (max_width, max_height) {
+		return Some(img);
 	}
-	if opts.preview {
-		return (200, 200);
+	let filter = cfg.filter_type.into();
+	Some(img.resize(max_width, max_height, filter))
+}
+
+fn webp_config(opts: &ProcessOptions, cfg: &ProcessorConfig) -> webp::WebPConfig {
+	let mut config = webp::WebPConfig::new().unwrap();
+	config.quality = opts.webp_quality.unwrap_or(cfg.webp_quality);
+	config.method = cfg.webp_method;
+	if opts.lossless {
+		config.lossless = 1;
+		config.alpha_compression = 0;
 	}
-	if opts.avatar {
-		return (WEBP_MAX_DIMENSION, 320);
-	}
-	(cfg.max_pixels, cfg.max_pixels)
+	config
 }
 
 pub(crate) fn resize(
@@ -1096,9 +1137,9 @@ impl<'a> Job<'a> {
 	}
 
 	fn encode_anim_inner(&mut self, frames: image::Frames, loop_count: u32) -> Output {
-		let mut conf = webp::WebPConfig::new().unwrap();
-		conf.quality = self.cfg.webp_quality;
-		conf.method = self.cfg.webp_method;
+		// AVIF は image crate 0.25 でアニメーションエンコード未対応のため、
+		// アニメーション入力は WebP アニメーションで出力する。
+		let conf = webp_config(self.opts, self.cfg);
 		let mut size: Option<(u32, u32)> = None;
 		let mut encoder = None;
 		let mut available_frames: u32 = 0;
@@ -1236,6 +1277,16 @@ impl<'a> Job<'a> {
 			}
 			_ => img,
 		};
+		// lossless 指定時、WebP 可逆圧縮でネイティブに表現できない入力
+		// (16bit 画像など) は PNG で出力し、ビット深度を維持する。
+		if self.opts.lossless && !self.opts.badge && !is_webp_lossless_compatible(&img) {
+			let img = resize_lossless(img, self.opts, self.cfg).ok_or_else(resize_error)?;
+			let mut buf = vec![];
+			return match img.write_to(&mut Cursor::new(&mut buf), image::ImageFormat::Png) {
+				Ok(_) => Ok(Encoded::new(buf, "image/png", ".png", None)),
+				Err(e) => Err(encode_error(e)),
+			};
+		}
 		let img = resize(img, self.opts, self.cfg).ok_or_else(resize_error)?;
 		if self.opts.badge && badge_entropy(&img.to_luma8()) < 0.1 {
 			return Err(ProcessError::coded(
@@ -1247,18 +1298,17 @@ impl<'a> Job<'a> {
 		let mut buf = vec![];
 		let (format, content_type, ext) = if self.opts.badge {
 			(image::ImageFormat::Png, "image/png", ".png")
-		} else if self.opts.accept_avif && self.cfg.encode_avif {
+		} else if self.opts.accept_avif && self.cfg.encode_avif && !self.opts.lossless {
 			(image::ImageFormat::Avif, "image/avif", ".avif")
 		} else {
 			let rgba = img.into_rgba8();
 			let has_transparency = rgba.pixels().any(|p| p.0[3] < 255);
-			if has_transparency {
+			// lossless 指定時は透過の有無によらず可逆 WebP で出力する (JPEG は非可逆のため)。
+			if has_transparency || self.opts.lossless {
 				let width = rgba.width();
 				let height = rgba.height();
 				let encoder = webp::Encoder::from_rgba(rgba.as_raw(), width, height);
-				let mut config = webp::WebPConfig::new().unwrap();
-				config.quality = self.cfg.webp_quality;
-				config.method = self.cfg.webp_method;
+				let config = webp_config(self.opts, self.cfg);
 				return match encoder.encode_advanced(&config) {
 					Ok(mem) => {
 						buf.extend_from_slice(&mem);
