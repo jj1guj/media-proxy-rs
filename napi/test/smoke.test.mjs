@@ -94,6 +94,16 @@ test('出力サイズと WebP 品質を都度指定できる', async () => {
 	assert.deepEqual(streamed.data, sized.data);
 });
 
+test('JPEG 品質を構築時と都度で指定できる', async () => {
+	const p = new MediaProcessor({ jpegQuality: 10 });
+	const low = await p.process(dummyPng, {});
+	const high = await p.process(dummyPng, { jpegQuality: 100 });
+	const byDefault = await new MediaProcessor().process(dummyPng, {});
+	assert.equal(low.contentType, 'image/jpeg');
+	assert.ok(low.data.length < byDefault.data.length);
+	assert.ok(high.data.length > byDefault.data.length);
+});
+
 test('lossless WebP を出力できる', async () => {
 	const p = new MediaProcessor();
 	const lossless = await p.process(dummyPng, { lossless: true });
@@ -121,10 +131,12 @@ test('範囲外の process オプションはエラー', () => {
 	assert.throws(() => p.process(dummyPng, { width: 0 }));
 	assert.throws(() => p.process(dummyPng, { height: 16384 }));
 	assert.throws(() => p.process(dummyPng, { webpQuality: 101 }));
+	assert.throws(() => p.process(dummyPng, { jpegQuality: 0 }));
 });
 
 test('範囲外のオプションは構築時にエラー', () => {
 	assert.throws(() => new MediaProcessor({ webpQuality: 101 }));
 	assert.throws(() => new MediaProcessor({ maxInputBytes: 0 }));
+	assert.throws(() => new MediaProcessor({ jpegQuality: 101 }));
 	assert.throws(() => new MediaProcessor({ fontDirs: ['/nonexistent-font-dir'] }));
 });

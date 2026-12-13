@@ -1317,7 +1317,7 @@ impl<'a> Job<'a> {
 					Err(e) => Err(encode_error(e)),
 				};
 			} else {
-				let quality = self.cfg.jpeg_quality;
+				let quality = self.opts.jpeg_quality.unwrap_or(self.cfg.jpeg_quality);
 				return match turbojpeg::compress_image(&rgba, quality, turbojpeg::Subsamp::Sub2x2) {
 					Ok(mem) => {
 						buf.extend_from_slice(&mem);

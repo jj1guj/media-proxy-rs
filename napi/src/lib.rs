@@ -33,6 +33,9 @@ pub struct MediaProcessorOptions {
 	pub max_input_bytes: Option<f64>,
 	#[napi(js_name = "webpQuality")]
 	pub webp_quality: Option<f64>,
+	/// 透過の無い画像を JPEG で出力するときの品質 (1..=100、既定 85)。
+	#[napi(js_name = "jpegQuality")]
+	pub jpeg_quality: Option<u32>,
 	/// ロッシー圧縮を AVIF で出力する。可逆 WebP には適用されない。
 	#[napi(js_name = "encodeAvif")]
 	pub encode_avif: Option<bool>,
@@ -70,6 +73,10 @@ pub struct ProcessOptions {
 	/// WebP の品質 (0..=100)。未指定なら構築時の `webpQuality` を使う。
 	#[napi(js_name = "webpQuality")]
 	pub webp_quality: Option<f64>,
+	/// JPEG の品質 (1..=100)。未指定なら構築時の `jpegQuality` を使う。
+	/// 透過の無い画像は JPEG で出力する (lossless 指定時を除く)。
+	#[napi(js_name = "jpegQuality")]
+	pub jpeg_quality: Option<u32>,
 	/// WebP を可逆圧縮で出力する。
 	pub lossless: Option<bool>,
 }
@@ -170,6 +177,7 @@ fn lib_process_options(opts: ProcessOptions) -> Result<LibProcessOptions> {
 		Some(q) if q.is_finite() && (0.0..=100.0).contains(&q) => Some(q as f32),
 		Some(_) => return Err(invalid_arg("webpQuality must be in 0..=100")),
 	};
+	let jpeg_quality = jpeg_quality(opts.jpeg_quality)?;
 	Ok(LibProcessOptions {
 		emoji: opts.emoji.unwrap_or(false),
 		avatar: opts.avatar.unwrap_or(false),
@@ -181,8 +189,17 @@ fn lib_process_options(opts: ProcessOptions) -> Result<LibProcessOptions> {
 		width,
 		height,
 		webp_quality,
+		jpeg_quality,
 		lossless: opts.lossless.unwrap_or(false),
 	})
+}
+
+fn jpeg_quality(value: Option<u32>) -> Result<Option<i32>> {
+	match value {
+		Some(q) if (1..=100).contains(&q) => Ok(Some(q as i32)),
+		Some(_) => Err(invalid_arg("jpegQuality must be in 1..=100")),
+		None => Ok(None),
+	}
 }
 
 #[napi]
@@ -220,6 +237,7 @@ impl MediaProcessor {
 			Some(q) if (0.0..=100.0).contains(&q) => q as f32,
 			Some(_) => return Err(invalid_arg("webpQuality must be in 0..=100")),
 		};
+		let jpeg_quality = jpeg_quality(opts.jpeg_quality)?.unwrap_or(85);
 		let concurrency = match opts.concurrency.unwrap_or(4) {
 			0 => return Err(invalid_arg("concurrency must be >= 1")),
 			v => v as usize,
@@ -251,6 +269,7 @@ impl MediaProcessor {
 			max_decode_pixels,
 			filter_type: FilterType::Triangle,
 			webp_quality,
+			jpeg_quality,
 			encode_avif: opts.encode_avif.unwrap_or(false),
 			load_system_fonts: opts.load_system_fonts.unwrap_or(false),
 			font_dirs,

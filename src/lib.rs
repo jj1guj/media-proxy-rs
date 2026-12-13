@@ -104,6 +104,8 @@ pub struct ProcessOptions {
 	pub height: Option<u32>,
 	/// WebP の品質 (0..=100)。None なら `ProcessorConfig::webp_quality` を使う。
 	pub webp_quality: Option<f32>,
+	/// JPEG の品質 (0-100)。None なら `ProcessorConfig::jpeg_quality` を使う。
+	pub jpeg_quality: Option<i32>,
 	/// WebP を可逆圧縮で出力する。品質は圧縮効率の調整に使われる。
 	/// 透過の無い画像も JPEG ではなく可逆 WebP で出力する。
 	/// WebP 可逆圧縮で表現できない入力 (16bit 画像など) は PNG で出力される。
@@ -473,6 +475,32 @@ mod tests {
 			)
 			.unwrap();
 		assert_eq!(low.content_type, "image/webp");
+		assert!(high.bytes.len() > low.bytes.len());
+	}
+
+	#[test]
+	fn process_respects_jpeg_quality() {
+		let src = include_bytes!("../asset/dummy.png");
+		let processor = Processor::new(ProcessorConfig::default());
+		let low = processor
+			.process(
+				src,
+				&ProcessOptions {
+					jpeg_quality: Some(1),
+					..Default::default()
+				},
+			)
+			.unwrap();
+		let high = processor
+			.process(
+				src,
+				&ProcessOptions {
+					jpeg_quality: Some(100),
+					..Default::default()
+				},
+			)
+			.unwrap();
+		assert_eq!(low.content_type, "image/jpeg");
 		assert!(high.bytes.len() > low.bytes.len());
 	}
 
