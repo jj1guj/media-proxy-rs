@@ -2,7 +2,7 @@
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-version="${LIBVIPS_VERSION:-8.18.0}"
+version="${LIBVIPS_VERSION:-8.18.8}"
 target_dir="${CARGO_TARGET_DIR:-${repo_root}/target}"
 source_dir="${target_dir}/libvips-src-${version}"
 build_dir="${target_dir}/libvips-build-${version}"

@@ -20,18 +20,13 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, OwnedSemaphorePermit, Rw
 use tokio_stream::StreamExt;
 
 #[cfg(feature = "avif-decoder")]
-mod avif_seq;
-mod browsersafe;
 mod cache;
 mod connect_breaker;
-mod image_test;
-mod img;
-mod mng;
 mod source_cache;
 mod ssrf;
-mod svg;
 
 use cache::{CacheKey, CacheResult, ResponseCache};
+use media_proxy_rs::FilterType;
 
 const HOST_THROTTLE_FALLBACK_COOLDOWN: Duration = Duration::from_secs(5);
 const METRIC_HOST_OTHER: &str = "other";
@@ -3500,7 +3495,7 @@ type AppState = (
 	reqwest::Client,
 	Arc<ConfigFile>,
 	Arc<Vec<u8>>,
-	Arc<resvg::usvg::fontdb::Database>,
+	Arc<media_proxy_rs::Processor>,
 	Arc<Semaphore>,
 	Arc<NetworkPolicy>,
 	Arc<DnsCache>,
@@ -3725,34 +3720,18 @@ pub struct RequestParams {
 	badge: Option<String>,
 	fallback: Option<String>,
 }
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-enum FilterType {
-	Nearest,
-	Triangle,
-	CatmullRom,
-	Gaussian,
-	Lanczos3,
-}
-impl From<FilterType> for image::imageops::FilterType {
-	fn from(val: FilterType) -> Self {
-		match val {
-			FilterType::Nearest => image::imageops::Nearest,
-			FilterType::Triangle => image::imageops::Triangle,
-			FilterType::CatmullRom => image::imageops::CatmullRom,
-			FilterType::Gaussian => image::imageops::Gaussian,
-			FilterType::Lanczos3 => image::imageops::Lanczos3,
-		}
-	}
-}
-impl From<FilterType> for fast_image_resize::FilterType {
-	fn from(val: FilterType) -> Self {
-		match val {
-			FilterType::Nearest => fast_image_resize::FilterType::Box,
-			FilterType::Triangle => fast_image_resize::FilterType::Bilinear,
-			FilterType::CatmullRom => fast_image_resize::FilterType::CatmullRom,
-			FilterType::Gaussian => fast_image_resize::FilterType::Mitchell,
-			FilterType::Lanczos3 => fast_image_resize::FilterType::Lanczos3,
-		}
+fn processor_config(config: &ConfigFile) -> media_proxy_rs::ProcessorConfig {
+	media_proxy_rs::ProcessorConfig {
+		max_pixels: config.max_pixels,
+		max_decode_pixels: (config.max_size / 4).max(1),
+		filter_type: config.filter_type,
+		webp_quality: config.webp_quality,
+		webp_method: config.webp_method,
+		jpeg_quality: config.jpeg_quality,
+		encode_avif: config.encode_avif,
+		load_system_fonts: config.load_system_fonts,
+		font_dirs: vec![std::path::PathBuf::from("asset/font/")],
+		default_font_family: None,
 	}
 }
 async fn shutdown_signal() {
@@ -3838,7 +3817,7 @@ fn main() {
 		let default_config=ConfigFile{
 			bind_addr: "0.0.0.0:12766".to_owned(),
 			timeout:10000,
-			user_agent: "https://github.com/yojo-art/media-proxy-rs".to_owned(),
+			user_agent: "https://github.com/jj1guj/media-proxy-rs".to_owned(),
 			max_size:32*1024*1024,
 			proxy:None,
 			filter_type:FilterType::Triangle,
@@ -4000,18 +3979,8 @@ fn main() {
 		.redirect(reqwest::redirect::Policy::none())
 		.build()
 		.unwrap();
-	let mut fontdb = resvg::usvg::fontdb::Database::new();
-	if config.load_system_fonts {
-		fontdb.load_system_fonts();
-	}
-	if std::path::Path::new("asset/font/").exists() {
-		fontdb.load_fonts_dir("asset/font/");
-	}
-	fontdb.load_font_source(resvg::usvg::fontdb::Source::Binary(Arc::new(
-		include_bytes!("../asset/font/Aileron-Light.otf"),
-	)));
-	let fontdb = Arc::new(fontdb);
-	// let arg_tup=(client,config,dummy_png,fontdb);
+	let processor = Arc::new(media_proxy_rs::Processor::new(processor_config(&config)));
+	processor.preload_fonts();
 
 	// CPU保護用セマフォ: decode/encodeのspawn_blocking区間のみ保持。
 	let max_concurrent_encode = num_cpus::get().max(2);
@@ -4095,7 +4064,7 @@ fn main() {
 		client,
 		config,
 		dummy_png,
-		fontdb,
+		processor,
 		encode_semaphore,
 		network_policy,
 		dns_cache,
@@ -5211,30 +5180,6 @@ struct PhaseTimings {
 	/// 上流が返したHTTPステータス。上流応答前の失敗ではNone。
 	upstream_status: Option<u16>,
 }
-/// 計測対象フェーズ(decode/encode は複数の return を持つ関数が多いため Drop で計測する)。
-pub(crate) enum Phase {
-	Decode,
-	Encode,
-}
-/// スコープ離脱時に経過時間を該当フェーズへ加算するガード。
-/// self を借用せず Arc を複製して保持するため、&mut self のメソッド内でも使える。
-pub(crate) struct PhaseGuard {
-	timings: Arc<Mutex<PhaseTimings>>,
-	start: Instant,
-	phase: Phase,
-}
-impl Drop for PhaseGuard {
-	fn drop(&mut self) {
-		if let Ok(mut t) = self.timings.lock() {
-			let e = self.start.elapsed();
-			match self.phase {
-				Phase::Decode => t.decode += e,
-				Phase::Encode => t.encode += e,
-			}
-		}
-	}
-}
-
 fn domain_from_url(value: &str, fallback: &str) -> String {
 	reqwest::Url::parse(value)
 		.ok()
@@ -5673,7 +5618,7 @@ async fn get_file_inner(
 		client,
 		config,
 		dummy_img,
-		fontdb,
+		processor,
 		encode_semaphore,
 		network_policy,
 		dns_cache,
@@ -5889,7 +5834,7 @@ async fn get_file_inner(
 		parms: q.clone(),
 		config: config.clone(),
 		dummy_img: dummy_img.clone(),
-		fontdb: fontdb.clone(),
+		processor: processor.clone(),
 		encode_semaphore: encode_semaphore.clone(),
 		buffer_budget: buffer_budget.clone(),
 		timings: timings.clone(),
@@ -6402,8 +6347,7 @@ async fn get_file_inner(
 					.saturating_sub(send_start.elapsed().as_millis() as u64);
 				if is_connect_phase
 					&& !breaker_open
-					&& !has_range
-					&& remaining_ms > config.fetch_retry_delay_ms
+					&& !has_range && remaining_ms > config.fetch_retry_delay_ms
 				{
 					global_stats.retry_attempts.fetch_add(1, Ordering::Relaxed);
 					if let Some(metrics) = &global_stats.otlp {
@@ -6995,7 +6939,7 @@ async fn get_file_inner(
 		config: config.clone(),
 		codec: Err(None),
 		dummy_img,
-		fontdb,
+		processor,
 		encode_semaphore,
 		buffer_budget,
 		dl_permit: Some(dl_permit),
@@ -7080,7 +7024,7 @@ struct SourceTransformContext {
 	parms: RequestParams,
 	config: Arc<ConfigFile>,
 	dummy_img: Arc<Vec<u8>>,
-	fontdb: Arc<resvg::usvg::fontdb::Database>,
+	processor: Arc<media_proxy_rs::Processor>,
 	encode_semaphore: Arc<Semaphore>,
 	buffer_budget: Arc<Semaphore>,
 	timings: Arc<Mutex<PhaseTimings>>,
@@ -7093,8 +7037,7 @@ impl SourceTransformContext {
 	async fn encode(
 		&self,
 		entry: source_cache::SourceEntry,
-	) -> Result<(axum::http::StatusCode, HeaderMap, axum::body::Body), axum::response::Response>
-	{
+	) -> Result<(axum::http::StatusCode, HeaderMap, axum::body::Body), axum::response::Response> {
 		let mut headers = self.headers.clone();
 		headers.insert("Cache-Control", "no-store".parse().unwrap());
 		headers.insert("X-Content-Type-Options", "nosniff".parse().unwrap());
@@ -7117,7 +7060,7 @@ impl SourceTransformContext {
 			config: self.config.clone(),
 			codec: Err(None),
 			dummy_img: self.dummy_img.clone(),
-			fontdb: self.fontdb.clone(),
+			processor: self.processor.clone(),
 			encode_semaphore: self.encode_semaphore.clone(),
 			buffer_budget: self.buffer_budget.clone(),
 			dl_permit: None,
@@ -7180,7 +7123,7 @@ struct RequestContext {
 	config: Arc<ConfigFile>,
 	codec: Result<image::ImageFormat, Option<image::ImageError>>,
 	dummy_img: Arc<Vec<u8>>,
-	fontdb: Arc<resvg::usvg::fontdb::Database>,
+	processor: Arc<media_proxy_rs::Processor>,
 	encode_semaphore: Arc<Semaphore>,
 	buffer_budget: Arc<Semaphore>,
 	dl_permit: Option<tokio::sync::OwnedSemaphorePermit>,
@@ -7193,13 +7136,91 @@ struct RequestContext {
 	stale_source: Option<source_cache::SourceEntry>,
 }
 impl RequestContext {
-	/// フェーズ計測ガードを生成する(Arcを複製して保持するため self を借用し続けない)。
-	pub(crate) fn phase_guard(&self, phase: Phase) -> PhaseGuard {
-		PhaseGuard {
-			timings: self.timings.clone(),
-			start: Instant::now(),
-			phase,
+	/// 画像処理ライブラリに渡すオプション。
+	fn process_options(&self) -> media_proxy_rs::ProcessOptions {
+		media_proxy_rs::ProcessOptions {
+			emoji: self.parms.emoji.is_some(),
+			avatar: self.parms.avatar.is_some(),
+			r#static: self.parms.r#static.is_some(),
+			preview: self.parms.preview.is_some(),
+			badge: self.parms.badge.is_some(),
+			content_type_hint: self
+				.headers
+				.get("Content-Type")
+				.and_then(|v| v.to_str().ok())
+				.map(str::to_owned),
+			accept_avif: self.is_accept_avif,
+			..Default::default()
 		}
+	}
+	fn image_size_hint(&self) -> (u32, u32) {
+		media_proxy_rs::image_size_hint(&self.process_options(), self.processor.config())
+	}
+	/// 画像処理ライブラリが返した計測値を記録する。
+	fn record_process_stats(&self, stats: &media_proxy_rs::ProcessStats) {
+		if let Ok(mut t) = self.timings.lock() {
+			t.decode += stats.decode;
+			t.encode += stats.encode;
+		}
+		if let Some(anim) = stats.anim {
+			self.record_anim(anim.frames, anim.in_bytes, anim.out_bytes);
+		}
+	}
+	/// 画像処理の結果をレスポンスにする。成功時はキャッシュにも格納する。
+	fn process_response(
+		&mut self,
+		result: Result<media_proxy_rs::Encoded, media_proxy_rs::ProcessError>,
+	) -> axum::response::Response {
+		let encoded = match result {
+			Ok(encoded) => encoded,
+			Err(error) => {
+				self.record_process_stats(&error.stats);
+				match error.kind {
+					media_proxy_rs::ProcessErrorKind::Internal => {
+						return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
+					}
+					media_proxy_rs::ProcessErrorKind::Encode => {
+						self.headers.remove("Content-Type");
+					}
+					_ => {}
+				}
+				self.headers.append(
+					"X-Proxy-Error",
+					error_header_value(&error.message, error.code),
+				);
+				// ほぼ単色の badge は表示しないよう 404 を返す。
+				let status = if error.kind == media_proxy_rs::ProcessErrorKind::BadgeSkipped {
+					axum::http::StatusCode::NOT_FOUND
+				} else {
+					axum::http::StatusCode::BAD_GATEWAY
+				};
+				return (status, self.headers.clone()).into_response();
+			}
+		};
+		self.record_process_stats(&encoded.stats);
+		self.headers.remove("Content-Type");
+		self.headers
+			.append("Content-Type", encoded.content_type.parse().unwrap());
+		self.headers.remove("Cache-Control");
+		if let Some(warning) = &encoded.warning {
+			self.headers.append(
+				"X-Proxy-Error",
+				error_header_value(warning, "WebPAnimEncodeError"),
+			);
+		} else {
+			self.headers.append(
+				"Cache-Control",
+				"max-age=31536000, immutable".parse().unwrap(),
+			);
+		}
+		Self::disposition_ext(&mut self.headers, encoded.ext);
+		self.cache_response(200, &self.headers.clone(), &encoded.bytes);
+		(
+			axum::http::StatusCode::OK,
+			self.headers.clone(),
+			encoded.bytes,
+		)
+			.into_response()
 	}
 	/// ボディ受信完了時の計測を記録する。
 	pub(crate) fn mark_body_done(&self, body_duration: Duration) {
@@ -7321,8 +7342,7 @@ impl RequestContext {
 		self,
 		resp: reqwest::Response,
 		is_img: bool,
-	) -> Result<(axum::http::StatusCode, HeaderMap, axum::body::Body), axum::response::Response>
-	{
+	) -> Result<(axum::http::StatusCode, HeaderMap, axum::body::Body), axum::response::Response> {
 		let status = resp.status();
 		let resp = PreDataStream::new(resp).await;
 		self.encode_stream(status, resp, is_img).await
@@ -7331,8 +7351,7 @@ impl RequestContext {
 	async fn encode_source(
 		mut self,
 		entry: source_cache::SourceEntry,
-	) -> Result<(axum::http::StatusCode, HeaderMap, axum::body::Body), axum::response::Response>
-	{
+	) -> Result<(axum::http::StatusCode, HeaderMap, axum::body::Body), axum::response::Response> {
 		self.source_cache = None;
 		self.stale_source = None;
 		drop(self.dl_permit.take());
@@ -7367,8 +7386,7 @@ impl RequestContext {
 		self,
 		entry: source_cache::SourceEntry,
 		reason: &'static str,
-	) -> Result<(axum::http::StatusCode, HeaderMap, axum::body::Body), axum::response::Response>
-	{
+	) -> Result<(axum::http::StatusCode, HeaderMap, axum::body::Body), axum::response::Response> {
 		let global_stats = self.global_stats.clone();
 		let result = Box::pin(self.encode_source(entry)).await;
 		let served = match &result {
@@ -7389,8 +7407,7 @@ impl RequestContext {
 		status: axum::http::StatusCode,
 		resp: PreDataStream,
 		mut is_img: bool,
-	) -> Result<(axum::http::StatusCode, HeaderMap, axum::body::Body), axum::response::Response>
-	{
+	) -> Result<(axum::http::StatusCode, HeaderMap, axum::body::Body), axum::response::Response> {
 		let mut is_svg = false;
 		let mut content_type = None;
 		if let Some(media) = self.headers.get("Content-Type") {
@@ -7468,17 +7485,18 @@ impl RequestContext {
 						self.headers
 							.append("Content-Type", "application/pdf".parse().unwrap());
 					}
+					#[cfg(feature = "vips")]
 					if libvips_dep::is_vips(head) {
 						is_img = true;
 					}
-					if crate::mng::is_mng_or_jng(head) {
+					if media_proxy_rs::is_mng_or_jng(head) {
 						is_img = true;
 						self.headers.remove("Content-Type");
 						self.headers
 							.append("Content-Type", "image/x-mng".parse().unwrap());
 					}
 					#[cfg(feature = "avif-decoder")]
-					if crate::avif_seq::is_avif_sequence(head) {
+					if media_proxy_rs::is_avif_sequence(head) {
 						is_img = true;
 						self.headers.remove("Content-Type");
 						self.headers
@@ -7529,7 +7547,7 @@ impl RequestContext {
 			}
 			self.cache_source();
 			drop(self.dl_permit.take()); // ダウンロード完了 → DL permit 解放
-										 // CPU permit を取得してエンコード
+								// CPU permit を取得してエンコード
 			let cpu_sem = self.encode_semaphore.clone();
 			let wait_start = Instant::now();
 			let _cpu_permit = match tokio::time::timeout(RESOURCE_WAIT_TIMEOUT, cpu_sem.acquire())
@@ -7554,21 +7572,46 @@ impl RequestContext {
 				t.wait += elapsed;
 				t.cpu_wait += elapsed;
 			}
-			let _decode_guard = self.phase_guard(Phase::Decode);
+			// デコード時間は、レンダリングの待ち時間とエンコードを含めた全体で計測する。
+			let decode_start = Instant::now();
 			let src_bytes = std::mem::take(&mut self.src_bytes);
-			let fontdb = self.fontdb.clone();
-			let size_hint = self.image_size_hint();
-			let max_decode_pixels = (self.config.max_size / 4).max(1);
+			let processor = self.processor.clone();
+			let mut opts = self.process_options();
+			opts.content_type_hint = Some("image/svg+xml".to_owned());
 			let timeout_ms = self.config.timeout;
-			if let Ok(img) = crate::svg::render_svg_blocking(
-				src_bytes,
-				fontdb,
-				size_hint,
-				max_decode_pixels,
-				timeout_ms,
+			let task = tokio::task::spawn_blocking(move || processor.process(&src_bytes, &opts));
+			let abort_handle = task.abort_handle();
+			let result = match tokio::time::timeout(
+				std::time::Duration::from_millis(timeout_ms.max(1)),
+				task,
 			)
 			.await
 			{
+				Ok(Ok(result)) => Some(result),
+				Ok(Err(_)) => None,
+				Err(_) => {
+					abort_handle.abort();
+					None
+				}
+			};
+			// レンダリングの失敗(Decode)・タイムアウトは SvgEncodeError として扱う。
+			let result = match result {
+				Some(Ok(mut encoded)) => {
+					encoded.stats.decode = decode_start.elapsed();
+					Some(Ok(encoded))
+				}
+				Some(Err(mut error)) if error.kind != media_proxy_rs::ProcessErrorKind::Decode => {
+					error.stats.decode = decode_start.elapsed();
+					Some(Err(error))
+				}
+				_ => {
+					if let Ok(mut t) = self.timings.lock() {
+						t.decode += decode_start.elapsed();
+					}
+					None
+				}
+			};
+			if let Some(result) = result {
 				self.headers.remove("Content-Length");
 				self.headers.remove("Content-Range");
 				self.headers.remove("Accept-Ranges");
@@ -7577,7 +7620,7 @@ impl RequestContext {
 					"Cache-Control",
 					"max-age=31536000, immutable".parse().unwrap(),
 				);
-				return Err(self.response_img(img));
+				return Err(self.process_response(result));
 			} else {
 				self.headers.remove("Content-Type");
 				self.headers.remove("Content-Length");
@@ -7650,9 +7693,9 @@ impl RequestContext {
 			}
 			self.cache_source();
 			drop(self.dl_permit.take()); // ダウンロード完了 → DL permit 解放
-										 // --- パススルー判定 ---
-										 // webp/png/jpeg/gif かつ badge/static 無 かつ寸法が目標以下かつサイズが閾値以下なら
-										 // デコード・再エンコードせず元バイト列をそのまま返す。
+								// --- パススルー判定 ---
+								// webp/png/jpeg/gif かつ badge/static 無 かつ寸法が目標以下かつサイズが閾値以下なら
+								// デコード・再エンコードせず元バイト列をそのまま返す。
 			if self.parms.badge.is_none() && self.parms.r#static.is_none() {
 				if let Ok(codec) = &self.codec {
 					let is_passthrough_format = matches!(
@@ -7735,7 +7778,9 @@ impl RequestContext {
 			let mut handle = self;
 			let task = tokio::runtime::Handle::current().spawn_blocking(move || {
 				let _cpu_permit = cpu_permit;
-				handle.encode_img()
+				let opts = handle.process_options();
+				let result = handle.processor.process(&handle.src_bytes, &opts);
+				handle.process_response(result)
 			});
 			let abort_handle = task.abort_handle();
 			let resp = match tokio::time::timeout(
@@ -7787,7 +7832,7 @@ impl RequestContext {
 		}
 		let is_browsersafe = self.headers.get("Content-Type").is_some_and(|media| {
 			let content_type = String::from_utf8_lossy(media.as_bytes());
-			crate::browsersafe::FILE_TYPE_BROWSERSAFE.contains(&content_type.as_ref())
+			media_proxy_rs::browsersafe::FILE_TYPE_BROWSERSAFE.contains(&content_type.as_ref())
 		});
 		if !is_browsersafe {
 			self.headers.remove("Content-Type");

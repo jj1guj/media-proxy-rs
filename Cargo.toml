@@ -4,89 +4,135 @@ version = "0.1.0"
 edition = "2021"
 
 [workspace]
-members = ["avif-decoder_dep", "libvips_dep"]
+members = ["avif-decoder_dep", "libvips_dep", "napi"]
 resolver = "2"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 [features]
-default = ["avif-decoder"]
+default = ["avif-decoder", "server", "vips", "heic"]
 avif-decoder = ["dep:avif-decoder_dep", "dep:mp4parse", "dep:dav1d"]
+# VIPSネイティブ形式の読み込み。libvips.so に動的リンクするため、
+# 配布用のバイナリ (napi) では無効にする。
+vips = ["dep:libvips_dep"]
+# HEICの読み込み。HEICの中身はHEVCで、heic-rsはHEVCの特許の権利を付与しないため、
+# 配布用のバイナリ (napi) では無効にする。
+heic = ["dep:heic-rs"]
+serde = ["dep:serde"]
+# フォントファイルを mmap で読む。長時間動く単体サーバー向け。
+# napi (Node のプロセス内) では、フォントファイルの差し替えで SIGBUS に
+# なるのを避けるため無効にする。
+memmap-fonts = ["resvg/memmap-fonts"]
+server = [
+    "dep:axum",
+    "dep:tokio",
+    "dep:tokio-stream",
+    "dep:tokio-util",
+    "dep:futures",
+    "dep:futures-util",
+    "dep:foyer",
+    "dep:reqwest",
+    "dep:tower-http",
+    "dep:mailparse",
+    "dep:iprange",
+    "dep:ipnet",
+    "serde",
+    "dep:serde_json",
+    "dep:urlencoding",
+    "dep:httpdate",
+    "dep:num_cpus",
+    "dep:tracing-subscriber",
+    "dep:opentelemetry",
+    "dep:opentelemetry_sdk",
+    "dep:opentelemetry-otlp",
+    "dep:indexmap",
+    "dep:sha2",
+    "memmap-fonts",
+]
 
 [dependencies]
-tokio-stream = "0.1"
-axum = { version = "^0.8", features = ["http2"] }
-tokio = { version = "1.53", features = ["rt-multi-thread", "signal", "fs", "io-util"] }
-tokio-util = { version = "0.7.19", features = ["io"] }
-futures = "0.3"
+tokio-stream = { version = "0.1", optional = true }
+axum = { version = "^0.8", features = ["http2"], optional = true }
+tokio = { version = "1.53", features = ["rt-multi-thread", "signal", "fs", "io-util"], optional = true }
+tokio-util = { version = "0.7.19", features = ["io"], optional = true }
+futures = { version = "0.3", optional = true }
 futures-util = { version = "0.3", default-features = false, features = [
     "sink",
     "std",
-] }
-foyer = { version = "=0.22.6", features = ["serde"] }
-serde = { version = "^1.0.229", features = ["derive"] }
-serde_json = "1"
+], optional = true }
+foyer = { version = "=0.22.6", features = ["serde"], optional = true }
+serde = { version = "^1.0.229", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
 reqwest = { version = "0.13", default-features = false, features = [
     "stream",
     "rustls",
     "http2",
-] }
+], optional = true }
 image = "^0.25.10"
 png = "0.18.1"
 #webp = { version = "0.3.0", default-features = false }
 webp = { git = "https://github.com/kozakura913/webp-rs.git", rev = "8e609215ac2e36dec51f31f7af56b41f6fdf8d91", default-features = false }
-resvg = { version = "0.48", features = [
+resvg = { version = "0.50", default-features = false, features = [
     "text",
-    "memmap-fonts",
+    "system-fonts",
     "raster-images",
+    "svgz",
 ] }
 rexif = "0.7"
 # No code uses this crate; it exists to enable the AVIF decoding features of `image`
 # (avif-native, nasm). cargo reports it as unused, but removing it breaks AVIF decoding.
 avif-decoder_dep = { path = "./avif-decoder_dep", optional = true }
-httpdate = "1"
+httpdate = { version = "1", optional = true }
 fast_image_resize = "6.1"
+lcms2 = "6.2"
+jpeg-decoder = { version = "0.3.2", default-features = false }
 jxl-oxide = { version = "0.12.6", features = ["image", "lcms2"] }
-jpeg2k = { version = "0.10.1", default-features = false, features = [
-    "image",
-    "openjp2",
-] }
-jpegxr = { git = "https://github.com/kozakura913/jpegxr", rev = "0cc3d7a5f33adbcc0aea402af5758905391db0f4" }
+jpeg2k = { version = "0.11", default-features = false, features = ["image"] }
+jpegxr = { git = "https://github.com/cheripia-dev/jpegxr", rev = "94b9fe0f9e0242f454883593d75888cd3fc71f3e" }
 mp4parse = { version = "0.17", features = ["unstable-api"], optional = true }
 dav1d = { version = "0.11", optional = true }
-urlencoding = "2.1.3"
-mailparse = "0.17.0"
-iprange = "0.6.7"
-ipnet = "2"
-num_cpus = "1.17.0"
+urlencoding = { version = "2.1.3", optional = true }
+mailparse = { version = "0.18.0", optional = true }
+iprange = { version = "0.6.7", optional = true }
+ipnet = { version = "2", optional = true }
+num_cpus = { version = "1.17.0", optional = true }
 turbojpeg = { version = "1.4", default-features = false, features = [
     "cmake",
     "image",
 ] }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
 opentelemetry = { version = "0.33", default-features = false, features = [
     "metrics",
-] }
+], optional = true }
 opentelemetry_sdk = { version = "0.33", default-features = false, features = [
     "metrics",
-] }
+], optional = true }
 opentelemetry-otlp = { version = "0.33", default-features = false, features = [
     "metrics",
     "http-proto",
     "reqwest-blocking-client",
-] }
-indexmap = "2"
-sha2 = "0.10"
-heic-rs = { version = "0.1.1", default-features = false }
+], optional = true }
+indexmap = { version = "2", optional = true }
+sha2 = { version = "0.10", optional = true }
+heic-rs = { version = "0.1.1", default-features = false, optional = true }
 hayro = { version = "0.7.1", default-features = false }
-tower-http = { version = "0.7", features = ["catch-panic"] }
-libvips_dep = { path = "./libvips_dep" }
+tower-http = { version = "0.7", features = ["catch-panic"], optional = true }
+libvips_dep = { path = "./libvips_dep", optional = true }
 
 [dev-dependencies]
 opentelemetry_sdk = { version = "0.33", default-features = false, features = [
     "metrics",
     "testing",
 ] }
+
+[[bin]]
+name = "media-proxy-rs"
+path = "src/main.rs"
+required-features = ["server"]
+
+[[example]]
+name = "healthcheck"
+required-features = ["server"]
 
 [profile.release]
 strip = true

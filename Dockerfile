@@ -1,4 +1,4 @@
-FROM --platform=$BUILDPLATFORM public.ecr.aws/docker/library/rust:latest AS cross_build
+FROM --platform=$BUILDPLATFORM rust:latest AS cross_build
 ARG BUILDARCH
 ARG TARGETARCH
 ARG TARGETVARIANT
@@ -7,8 +7,8 @@ COPY crossfiles /app/crossfiles
 RUN bash /app/crossfiles/deps.sh
 
 FROM --platform=$BUILDPLATFORM cross_build AS dav1d
-RUN git clone --branch 1.4.3 --depth 1 https://github.com/videolan/dav1d.git /dav1d_src
-RUN cd /dav1d_src && bash -c "source /app/crossfiles/meson.sh && meson build -Dprefix=/dav1d -Denable_tools=false -Denable_examples=false -Ddefault_library=static --buildtype release --cross-file /app/crossfiles/cross.txt"
+RUN git clone --branch 1.5.5 --depth 1 https://github.com/videolan/dav1d.git /dav1d_src
+RUN cd /dav1d_src && bash -c "source /app/crossfiles/meson.sh && meson build -Dprefix=/dav1d -Denable_tools=false -Denable_examples=false -Denable_tests=false -Ddefault_library=static --buildtype release --cross-file /app/crossfiles/cross.txt"
 RUN cd /dav1d_src && bash -c "source /app/crossfiles/meson.sh && ninja -C build"
 RUN cd /dav1d_src && bash -c "source /app/crossfiles/meson.sh && ninja -C build install"
 
@@ -18,7 +18,7 @@ RUN cd /lcms2_src && bash -c "source /app/crossfiles/meson.sh && meson build --p
 RUN cd /lcms2_src && bash -c "source /app/crossfiles/meson.sh && ninja -C build"
 RUN cd /lcms2_src && bash -c "source /app/crossfiles/meson.sh && ninja -C build install"
 
-FROM --platform=$TARGETPLATFORM public.ecr.aws/docker/library/alpine:latest AS vips
+FROM --platform=$TARGETPLATFORM alpine:latest AS vips
 RUN apk add --no-cache bash build-base expat-dev git glib-dev meson ninja pkgconf python3
 COPY crossfiles /app/crossfiles
 RUN LIBVIPS_PREFIX=/vips bash /app/crossfiles/build-libvips.sh
@@ -43,11 +43,13 @@ COPY --from=vips /usr/lib /vips-system-lib
 ENV LD_LIBRARY_PATH=/dav1d/lib:/lcms2/lib
 COPY src ./src
 COPY Cargo.toml ./Cargo.toml
+COPY Cargo.lock ./Cargo.lock
 COPY asset ./asset
 COPY examples ./examples
+COPY napi ./napi
 RUN --mount=type=cache,target=/var/cache/cargo --mount=type=cache,target=/app/target bash /app/crossfiles/build.sh
 
-FROM public.ecr.aws/docker/library/alpine:latest
+FROM alpine:latest
 ARG UID="852"
 ARG GID="852"
 RUN apk add --no-cache expat glib libgcc && addgroup -g "${GID}" proxy && adduser -u "${UID}" -G proxy -D -h /media-proxy-rs -s /bin/sh proxy
