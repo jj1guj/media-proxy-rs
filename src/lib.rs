@@ -802,6 +802,62 @@ mod tests {
 		assert_eq!(err.code, "DecodeError");
 	}
 
+	/// 赤・緑・青の 3 フレーム (8x8、各 100ms、無限ループ) のアニメーション JPEG XL。
+	/// ImageMagick で作った GIF を libjxl の cjxl で可逆変換したもの。
+	const ANIMATED_JXL: &[u8] = &[
+		0xff, 0x0a, 0x41, 0x04, 0x01, 0x08, 0x28, 0x2e, 0x09, 0x08, 0x00, 0x2a, 0x00, 0x00, 0x38,
+		0x00, 0x4b, 0x18, 0x8b, 0x15, 0x80, 0x5d, 0xd6, 0x7f, 0x14, 0x29, 0x4f, 0x4d, 0xfc, 0x01,
+		0x08, 0x00, 0x2a, 0x00, 0x00, 0x38, 0x00, 0x4b, 0x18, 0x8b, 0x15, 0x80, 0x5d, 0xd6, 0x7f,
+		0xc2, 0xa3, 0x4d, 0x4d, 0xfc, 0x01, 0x08, 0x00, 0x2a, 0x04, 0x00, 0x38, 0x00, 0x4b, 0x18,
+		0x8b, 0x15, 0x80, 0x5d, 0xd6, 0x7f, 0x8c, 0x01, 0x4b, 0x4d, 0xfc, 0x01,
+	];
+
+	fn jxl_options(r#static: bool, badge: bool) -> ProcessOptions {
+		ProcessOptions {
+			r#static,
+			badge,
+			content_type_hint: Some("image/jxl".to_owned()),
+			..Default::default()
+		}
+	}
+
+	#[test]
+	fn process_animated_jxl_keeps_animation() {
+		let processor = Processor::new(ProcessorConfig::default());
+		let encoded = processor
+			.process(ANIMATED_JXL, &jxl_options(false, false))
+			.unwrap();
+		assert_eq!(encoded.content_type, "image/webp");
+		assert_eq!(encoded.stats.anim.map(|a| a.frames), Some(3));
+	}
+
+	#[test]
+	fn process_animated_jxl_static_is_first_frame() {
+		let processor = Processor::new(ProcessorConfig::default());
+		let encoded = processor
+			.process(ANIMATED_JXL, &jxl_options(true, false))
+			.unwrap();
+		assert_eq!(encoded.content_type, "image/jpeg");
+		assert!(encoded.stats.anim.is_none());
+		// 先頭のフレーム (赤) の静止画になる。
+		let decoded = image::load_from_memory_with_format(&encoded.bytes, image::ImageFormat::Jpeg)
+			.unwrap()
+			.into_rgb8();
+		let p = decoded.get_pixel(4, 4).0;
+		assert!(p[0] > 200 && p[1] < 60 && p[2] < 60, "{p:?}");
+	}
+
+	#[test]
+	fn process_animated_jxl_badge_is_png() {
+		let processor = Processor::new(ProcessorConfig::default());
+		let result = processor.process(ANIMATED_JXL, &jxl_options(false, true));
+		// 単色の画像は badge では BadgeSkipped になる。アニメーションの WebP にならないことを確かめる。
+		match result {
+			Ok(encoded) => assert_eq!(encoded.content_type, "image/png"),
+			Err(e) => assert_eq!(e.kind, ProcessErrorKind::BadgeSkipped),
+		}
+	}
+
 	#[test]
 	fn svg_text_renders_without_system_fonts() {
 		let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="32"><text x="0" y="20" font-family="sans-serif">Ab</text></svg>"#;
