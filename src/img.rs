@@ -614,15 +614,11 @@ impl<'a> Job<'a> {
 			Ok(codec) => crate::color::extract_raster_icc(self.src, codec),
 			Err(_) => None,
 		};
-		if self.opts.r#static {
-			return self.encode_single(icc);
-		}
-		if self.opts.badge {
-			return self.encode_single(icc);
-		}
 		let codec = match &self.codec {
 			Ok(codec) => *codec,
 			Err(e) => {
+				// image クレートで判定できない形式は、static・badge でも形式ごとの経路で
+				// 処理する (各経路が先頭フレームのみの処理などを扱う)。
 				return match self.content_type() {
 					Some("image/jxl") => self.encode_jxl(),
 					#[cfg(feature = "avif-decoder")]
@@ -632,6 +628,8 @@ impl<'a> Job<'a> {
 					#[cfg(feature = "heic")]
 					Some("image/heic") => self.encode_heic(),
 					Some("application/pdf") => self.encode_pdf(),
+					// 形式が分からない入力は、従来どおり encode_single のエラーを返す。
+					_ if self.opts.r#static || self.opts.badge => self.encode_single(icc),
 					_ => Err(ProcessError::coded(
 						ProcessErrorKind::Unsupported,
 						format!("CodecError:{:?}", e),
@@ -640,6 +638,12 @@ impl<'a> Job<'a> {
 				};
 			}
 		};
+		if self.opts.r#static {
+			return self.encode_single(icc);
+		}
+		if self.opts.badge {
+			return self.encode_single(icc);
+		}
 		match codec {
 			image::ImageFormat::Jpeg => {
 				// CMYK の ICC プロファイル付き JPEG は、encode_single の専用経路で変換する。
