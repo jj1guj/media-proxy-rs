@@ -11,7 +11,7 @@ env:
   CARGO_TERM_COLOR: always
   # dav1d / lcms2 の版はここに1か所だけ書く。
   # Linux Docker には build-args で渡す。
-  DAV1D_VERSION: 1.5.4
+  DAV1D_VERSION: 1.5.5
   LCMS2_VERSION: lcms2.16
   # 全プラットフォームで Rust 1.97.1 に固定 (rust-toolchain.toml と同じ値)。
   RUST_VERSION: 1.97.1
