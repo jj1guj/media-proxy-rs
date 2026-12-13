@@ -732,6 +732,76 @@ mod tests {
 			.any(|f| f.families.iter().any(|(n, _)| *n == fonts.default_family)));
 	}
 
+	/// 赤い四角を1つ描いた 1 ページの PDF。
+	fn minimal_pdf() -> Vec<u8> {
+		let content = b"1 0 0 rg 10 10 80 60 re f";
+		let objects = [
+			"<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+			"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+			"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 80] /Contents 4 0 R >>".to_owned(),
+			format!(
+				"<< /Length {} >>\nstream\n{}\nendstream",
+				content.len(),
+				std::str::from_utf8(content).unwrap()
+			),
+		];
+		let mut pdf = b"%PDF-1.4\n".to_vec();
+		let mut offsets = vec![];
+		for (i, obj) in objects.iter().enumerate() {
+			offsets.push(pdf.len());
+			pdf.extend_from_slice(format!("{} 0 obj\n{}\nendobj\n", i + 1, obj).as_bytes());
+		}
+		let xref = pdf.len();
+		pdf.extend_from_slice(
+			format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+		);
+		for offset in offsets {
+			pdf.extend_from_slice(format!("{:010} 00000 n \n", offset).as_bytes());
+		}
+		pdf.extend_from_slice(
+			format!(
+				"trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n",
+				objects.len() + 1,
+				xref
+			)
+			.as_bytes(),
+		);
+		pdf
+	}
+
+	#[test]
+	fn process_pdf_with_static_and_badge() {
+		// image クレートで判定できない形式も、static・badge で処理できること。
+		let src = minimal_pdf();
+		let processor = Processor::new(ProcessorConfig::default());
+		for (r#static, badge) in [(false, false), (true, false), (false, true)] {
+			let opts = ProcessOptions {
+				r#static,
+				badge,
+				content_type_hint: Some("application/pdf".to_owned()),
+				..Default::default()
+			};
+			let encoded = processor
+				.process(&src, &opts)
+				.unwrap_or_else(|e| panic!("static={static} badge={badge}: {e}"));
+			// PDF のページ外 (描画の無い部分) は透過になるため WebP で出力される。
+			let expected = if badge { "image/png" } else { "image/webp" };
+			assert_eq!(encoded.content_type, expected);
+		}
+	}
+
+	#[test]
+	fn process_unknown_format_with_static_keeps_error() {
+		let processor = Processor::new(ProcessorConfig::default());
+		let opts = ProcessOptions {
+			r#static: true,
+			..Default::default()
+		};
+		let err = processor.process(b"not an image", &opts).unwrap_err();
+		// 修正前と同じく encode_single のデコードエラーを返す。
+		assert_eq!(err.code, "DecodeError");
+	}
+
 	#[test]
 	fn svg_text_renders_without_system_fonts() {
 		let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="32"><text x="0" y="20" font-family="sans-serif">Ab</text></svg>"#;
