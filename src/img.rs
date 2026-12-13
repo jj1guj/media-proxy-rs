@@ -983,7 +983,10 @@ impl<'a> Job<'a> {
 
 		let keyframes = image.num_loaded_keyframes();
 		let animated = image.image_header().metadata.animation.is_some() && keyframes > 1;
-		if animated && !image.is_loading_done() {
+		// static・badge では先頭のフレームの静止画にする (ほかのアニメーション形式と同じ)。
+		// 先頭のフレームは読み込み済みなので、途中で切れたファイルでも静止画にできる。
+		let first_frame_only = self.opts.r#static || self.opts.badge;
+		if animated && !first_frame_only && !image.is_loading_done() {
 			return Err(ProcessError::coded(
 				ProcessErrorKind::Decode,
 				"JpegXLTruncated",
@@ -991,7 +994,7 @@ impl<'a> Job<'a> {
 			));
 		}
 
-		if !animated {
+		if !animated || first_frame_only {
 			let render = timed(&mut self.stats.decode, || image.render_frame(0));
 			let render = render.map_err(jxl_error)?;
 			let img = jxl_render_to_image(&render).ok_or_else(|| {
