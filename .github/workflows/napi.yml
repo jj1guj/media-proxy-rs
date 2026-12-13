@@ -1,0 +1,131 @@
+name: NAPI
+
+# npmへの公開は当面行わない。Linux向けのビルドとスモークテストのみ。
+on:
+  pull_request:
+    branches: ["jj1guj_develop"]
+  push:
+    branches: ["jj1guj_develop"]
+
+env:
+  CARGO_TERM_COLOR: always
+  # dav1d / lcms2 の版はここに1か所だけ書く。
+  # Linux Docker には build-args で渡す。
+  DAV1D_VERSION: 1.5.4
+  LCMS2_VERSION: lcms2.16
+  # 全プラットフォームで Rust 1.97.1 に固定 (rust-toolchain.toml と同じ値)。
+  RUST_VERSION: 1.97.1
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            platform: linux-x64-gnu
+            dockerfile_target: out-x86_64
+          - target: aarch64-unknown-linux-gnu
+            platform: linux-arm64-gnu
+            dockerfile_target: out-aarch64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
+        with:
+          image: tonistiigi/binfmt:latest
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build napi binary in Docker
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: .github/napi/Dockerfile
+          target: ${{ matrix.dockerfile_target }}
+          # 版は workflow の env から渡す (Dockerfile の ARG 既定値に頼らない)。
+          build-args: |
+            RUST_VERSION=${{ env.RUST_VERSION }}
+            DAV1D_VERSION=${{ env.DAV1D_VERSION }}
+            LCMS2_VERSION=${{ env.LCMS2_VERSION }}
+          outputs: type=local,dest=./napi-out
+          cache-from: type=gha,scope=napi-${{ matrix.target }}
+          cache-to: type=gha,mode=max,scope=napi-${{ matrix.target }}
+
+      - name: Rename artifact
+        run: |
+          mkdir -p artifacts
+          mv ./napi-out/media-proxy-napi.${{ matrix.platform }}.node ./artifacts/media-proxy-napi.${{ matrix.platform }}.node
+
+      - name: Stage index.js/index.d.ts for release
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: |
+          # index.js は全プラットフォーム共通のローダー。x86_64 の物を代表で使う。
+          cp ./napi-out/index.js ./artifacts/index.js
+          cp ./napi-out/index.d.ts ./artifacts/index.d.ts
+
+      - name: Smoke test (x86_64)
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: |
+          node -e '
+            const { MediaProcessor } = require("./artifacts/media-proxy-napi.${{ matrix.platform }}.node");
+            const fs = require("fs");
+            const png = fs.readFileSync("asset/dummy.png");
+            (async () => {
+              const p = new MediaProcessor();
+              const avatar = await p.process(png, { avatar: true });
+              if (!avatar.contentType.includes("jpeg")) throw new Error("avatar should be jpeg: " + avatar.contentType);
+              const badge = await p.process(png, { badge: true });
+              if (!badge.contentType.includes("png")) throw new Error("badge should be png: " + badge.contentType);
+              console.log("x86_64 smoke test ok");
+            })().catch(e => { console.error(e); process.exit(1); });
+          '
+
+      - name: Smoke test (aarch64)
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        run: |
+          docker run --rm --platform linux/arm64 \
+            -v "$PWD/artifacts:/artifacts:ro" \
+            -v "$PWD/asset/dummy.png:/dummy.png:ro" \
+            node:22-slim \
+            node -e '
+              const { MediaProcessor } = require("/artifacts/media-proxy-napi.linux-arm64-gnu.node");
+              const fs = require("fs");
+              const png = fs.readFileSync("/dummy.png");
+              (async () => {
+                const p = new MediaProcessor();
+                const avatar = await p.process(png, { avatar: true });
+                if (!avatar.contentType.includes("jpeg")) throw new Error("avatar should be jpeg: " + avatar.contentType);
+                const badge = await p.process(png, { badge: true });
+                if (!badge.contentType.includes("png")) throw new Error("badge should be png: " + badge.contentType);
+                console.log("aarch64 smoke test ok");
+              })().catch(e => { console.error(e); process.exit(1); });
+            '
+
+      - name: Gzip artifact
+        working-directory: artifacts
+        run: gzip -9 media-proxy-napi.${{ matrix.platform }}.node
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: media-proxy-napi-${{ matrix.target }}
+          path: artifacts/media-proxy-napi.${{ matrix.platform }}.node.gz
+          if-no-files-found: error
+
+      - name: Upload JS binding artifact
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        uses: actions/upload-artifact@v7
+        with:
+          name: media-proxy-napi-js
+          path: |
+            artifacts/index.js
+            artifacts/index.d.ts
+          if-no-files-found: error

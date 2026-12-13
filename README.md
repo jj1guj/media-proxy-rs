@@ -82,6 +82,18 @@ amd64ではデフォルトでx86-64-v3向けにビルドしますが、x86-64-v3
 4. `bash crossfiles/build-libvips.sh`
 5. `cargo build --release`
 
+## Node.js バインディング (napi)
+
+画像のリサイズ、再エンコード機能のみ提供されます  
+npmへの公開は当面行わず、CIでのビルドとテストのみ行います
+
+対応プラットフォーム:
+
+- `linux-x64-gnu` (glibc 2.28 以上)
+- `linux-arm64-gnu` (glibc 2.28 以上)
+
+配布用のバイナリのため、`vips`・`heic` featureは含めません(VIPSネイティブ形式・HEICは読み込めません)
+
 ## 対応する画像形式
 
 - AVIF(dav1d)
