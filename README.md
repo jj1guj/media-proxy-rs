@@ -169,56 +169,24 @@ source cacheは要求元URLをキーに200レスポンスの本文を保存し�
 
 `observation_hosts`にホスト名を指定すると、`observation_interval_ms`（既定10000ms）ごとに`host_throttle_window`ログを出力します。ログにはホスト別の上流送信数、2xx・429・その他応答数、制御下通過数、拒否数、合計待機時間、現在・最大キュー深度、現在レート、トークン数、クールダウン残時間、回復状態が含まれます。通信・応答・待機・拒否がなくキューも空の観測窓は出力しません。空配列の場合は出力しません。
 
-`proactive_hosts`には予防制御を行うホストと設定をマップ形式で指定します。キーはscheme・path・portを含まないホスト名で、大文字小文字を区別せず完全一致します。ワイルドカードや暗黙のサブドメイン一致は行いません。対象ホストは`observation_hosts`にも自動追加されます。学習したレートとburstによる仮想Token Bucketで要求をPass・Wait・Rejectに判定し、Wait判定だけ実際に待機させます。予測待機がリクエスト期限または`max_wait_ms`を超える場合は仮想Rejectとして扱い、予防制御では待たせず送信します。その他の仮想Reject判定もfail-openで送信し、予防制御によってリクエストを拒否しません。待機後も既存のリアクティブ429制御が適用されます。
+`proactive_hosts`には予防制御を行うホストと設定をマップ形式で指定します。キーはscheme・path・portを含まないホスト名で、大文字小文字を区別せず完全一致します。ワイルドカードや暗黙のサブドメイン一致は行いません。対象ホストは`observation_hosts`にも自動追加されます。設定した固定のレートとburstによる仮想Token Bucketで要求をPass・Wait・Rejectに判定し、Wait判定だけ実際に待機させます。予測待機がリクエスト期限または`max_wait_ms`を超える場合は仮想Rejectとして扱い、予防制御では待たせず送信します。その他の仮想Reject判定もfail-openで送信し、予防制御によってリクエストを拒否しません。待機後も既存のリアクティブ429制御が適用されます。
 
 仮想Wait・Reject判定となったとき、変換後キャッシュまたはsource cacheにstaleがあれば、待機・上流送信を行わずstaleを返します。Wait判定で予約した仮想トークンは返却します。staleで応答したリクエストはエラーとして集計しません。Rangeリクエストは対象外で、判定後にstaleが失われていた場合は従来どおり送信します。`host_throttle_window`の`stale_instead_of_wait`・`stale_instead_of_reject`は、判定別にstaleで代替した件数です。これらは流量制御メトリクスの`passed`・`waited`・`rejected`には含めません。
 
 上流429を受けたホストのクールダウン・回復中は、予防制御の対象かどうかにかかわらず、staleがあれば待機・上流送信を行わずstaleを返します。staleがなければ従来どおり回復キューで待機します。`host_throttle_window`の`stale_instead_of_cooldown`は、この理由でstaleを返した件数です。
 
-学習状態は保存しません。再起動すると、設定の初期値から学習し直します。以前の`host_throttle.proactive_state_path`は使われず、設定されている場合は起動時に警告します。
-
 ```json
 "proactive_hosts": {
   "media.example.com": {
-    "initial_requests_per_second": 2.0,
-    "min_requests_per_second": 0.5,
-    "max_requests_per_second": 8.0,
-    "burst": 5,
-    "decrease_factor": 0.7,
-    "increase_step": 0.1,
-    "increase_interval_secs": 60,
-    "quiet_period_secs": 120
+    "requests_per_second": 0.6,
+    "burst": 14
   }
 }
 ```
 
-Pass側429のエピソード開始時は仮想レートとburstへ`decrease_factor`を乗算し、レートは`min_requests_per_second`を下限とします。推定上限も429が発生したレートの90%以下へ引き下げます。Pass側429なしで`quiet_period_secs`が経過し、観測窓の仮想需要が現在レートの80%以上、または仮想待機・拒否が発生した窓を3回確認した場合だけ、`increase_interval_secs`間隔でレートを`increase_step`ずつ推定上限まで増加させます。仮想的に即時通過して実際に2xxとなった応答がない窓では増加しません。`initial_requests_per_second`と`burst`は初期値、`initial_estimated_limit`は推定上限の初期値（省略時は設定上限）、`min_requests_per_second`と`max_requests_per_second`は学習の安全境界です。
+`requests_per_second`（0より大きい値）と`burst`（正整数）は必須です。レートとburstは学習せず、設定値のまま使います。以前の学習用の設定項目（`initial_requests_per_second`、`min_requests_per_second`、`max_requests_per_second`、`decrease_factor`、`wait_429`など）は使われず、設定されている場合は起動時に警告します。`host_throttle.proactive_state_path`も同様に使われません。
 
-burstの目標は直近300個の有効な1秒要求数のp95に25%の余裕を加えた値です。回復サンプルが`recovery_min_samples`以上、Reject率が`target_reject_ratio`超、Wait/Reject側2xxの根拠あり、かつPass側429なしで`burst_recovery_quiet_period_secs`が経過すると、目標まで`burst_increase_step`ずつ拡張します。需要低下による縮小とPass側429による縮小も行います。burstが目標を満たしてもReject圧力が残り、Pass側429なしで`rate_recovery_quiet_period_secs`（既定24時間）が経過し、Wait側の短期停止中でなければ、推定上限を`estimated_limit_increase_step`ずつ引き上げます。
-
-需要低下によるburst縮小は、有効な1秒要求数サンプルが60個以上あり、観測目標が現在のburstより3以上低い状態が`burst_decrease_observation_secs`（省略時1800秒）継続した場合だけ、1段階ずつ行います。設定値は正整数です。既存の安定期間・調整間隔の条件も満たす必要があります。サンプル不足・目標の回復・burst拡張・Pass側429で継続判定をリセットし、縮小後も次の縮小には改めて継続時間を要求します。Pass側429による即時縮小はこの待機の対象外です。
-
-低目標の継続時間は保存・復元し、停止中の時間は加算しません。旧形式の保存データに継続時間がない場合は未観測から開始します。診断ログでは`burst_decrease_blockers`に縮小阻害条件を記録し、`burst_decrease_observation_period`は継続時間不足、`burst_target_not_low`は目標との差が不十分であることを示します。縮小判定の`insufficient_burst_samples`は60個未満を意味します。`burst_decrease_pending`・`burst_decrease_remaining_secs`・`burst_decrease_observation_secs`で継続判定中か、残り時間と設定値を確認できます。
-
-推定上限の探索は小幅な段階探索とし、引き上げた上限にsafe rateが到達してから、`rate_probe_observation_secs`（既定3600秒）以上かつ新規shadow判定が`rate_probe_min_samples`（既定1000件）以上となるまで、次の上限引き上げを行いません。両設定は省略でき、指定時は正整数が必要です。観測サンプルは到達後のPass・Wait・Reject判定の合計で、引き上げ前のサンプルは含めません。burst調整による回復サンプルのリセットとは独立して数えます。初回探索にはこの観測待ちはありません。推定上限までの通常レート回復やburst調整の条件は変更しません。
-
-到達待ち・観測中の状態は保存し、停止中の時間は観測時間に加算しません。旧形式の保存データに観測状態がない場合は初回探索として扱います。Pass側429では従来どおり減速し、観測状態を破棄して24時間の回復停止へ戻ります。発生時のレートと探索上限は既存の`upstream_429`理由の変更ログに残ります。
-
-診断ログの`rate_limit_blockers`には`rate_probe_target_pending`（safe rateの探索上限到達待ち）、`rate_probe_observation_period`（到達後の観測時間不足）、`insufficient_rate_probe_samples`（新規判定数不足）を追加します。`rate_probe_active`・`rate_probe_target_pending`・`rate_probe_remaining_secs`・`rate_probe_new_samples`・`rate_probe_min_samples`・`rate_probe_observation_secs`で状態と必要条件を確認できます。
-
-Wait側429はPass側の24時間時計をリセットしません。各ホスト設定の`wait_429`で、Wait側応答だけを対象とする短期判定を設定します。既定値は`window_secs=300`、`min_samples=20`、`max_ratio=0.05`、`consecutive_threshold=3`、`pause_secs=300`です。Wait側429を受信した時点で、直近の観測窓の応答数が20件以上かつ429率が5%以上、またはWait側応答の429が3連続なら、推定上限の回復を5分停止します。窓は1秒単位のバケットで集計します。停止条件を満たす後続のWait側429で期限を延長しますが、非429応答では延長しません。Wait側の非429応答、または観測窓全体にWait応答がなくなった場合に連続数をリセットします。burst回復と、既存の推定上限までの通常レート回復はこの短期停止の対象外です。Reject側429は回復時計に影響させません。
-
-`wait_429`は省略・部分指定ができ、省略したフィールドは既定値を使います。`window_secs`は1〜3600秒、`pause_secs`は1〜86400秒、サンプル数と連続数は正整数、`max_ratio`は0超1以下です。閾値は初期値であり、Wait側の実測値に合わせて調整できます。短期窓・連続数・停止残時間も保存し、再起動で停止を解除しません。旧形式の保存ファイルは読み込み可能で、旧来のPass/Wait共通時計に代えて保存済みのPass側429時計を引き継ぎます。
-
-実効レート、推定上限、burstが変化した場合は`proactive_learning_adjusted`ログを出力します。`old_safe_rate`、`new_safe_rate`、`old_estimated_limit`、`new_estimated_limit`、`old_burst`、`new_burst`、`confidence`、`sample_count`、`qualified_sample_count`、`qualified_windows_since_increase`、`rate_limit_episodes`、`reason`で変更内容と理由を確認できます。`confidence`は総要求数ではなく、上記の負荷条件を満たした窓で仮想的に即時通過し、実際に2xxとなった`qualified_sample_count`を観測量として計算します。`host_throttle_window`の`shadow_passed`、`shadow_passed_2xx`、`shadow_waited`、`shadow_rejected`は即時通過、即時通過後の2xx、待機後通過、拒否になる仮想判定数です。`shadow_wait_ms`は予測待機時間の合計、`shadow_queue_peak`は仮想最大待機数、`shadow_rate_per_second`と`shadow_tokens`は現在の学習状態です。
-
-回復条件の診断は`proactive_recovery_deferred`ログで確認できます。要求・2xx応答・429応答のある観測窓で、ホストごとに最大60秒に1回出力します。`phase=before_adjustment`は学習値を変更する前の判定です。`burst_blockers`はburst拡張、`rate_limit_blockers`は推定上限の引き上げ、`safe_rate_blockers`は現在レートの回復を妨げる条件をカンマ区切りですべて列挙します。`eligible`はその時点で阻害条件がないことを示し、変更の実行結果は`proactive_learning_adjusted`で確認します。
-
-主な理由は`quiet_period`（Pass側429後の安定期間不足）、`insufficient_recovery_samples`（回復サンプル不足）、`reject_pressure_below_target`（Reject率が目標を超えていない）、`no_constrained_2xx`（Wait/Reject側の2xx根拠なし）、`insufficient_burst_samples`（burstサンプル10個未満）、`burst_429_quiet_period`（burst回復用の無Pass側429期間不足）、`rate_429_quiet_period`（rate回復用の無Pass側429期間不足）、`wait_429_short_term_pause`（Wait側429の短期停止中）、`burst_recovery_pending`（burst拡張を優先）、`burst_target_reached`（観測burst目標に到達）、`estimated_limit_reached`（現在レートが推定上限に到達）、`max_rate_reached`（設定上限に到達）です。通常のレート回復では`no_passed_2xx`、`no_load_evidence`、`insufficient_qualified_windows`、`increase_interval`も記録し、burst調整の間隔不足は`burst_adjustment_interval`で示します。
-
-`host_throttle_window`の`shadow_passed_responses`・`shadow_waited_responses`・`shadow_rejected_responses`は判定別の上流応答数、`shadow_passed_429`・`shadow_waited_429`・`shadow_rejected_429`はそのうちの429数です。判定時と応答時の窓が異なる場合もあるため、429率は要求判定数ではなく応答数を分母にします。短期窓の状態と設定は`proactive_recovery_deferred`の`wait_response_count`・`wait_429_count`・`wait_429_ratio`・`wait_429_consecutive`・`wait_429_pause_remaining_secs`・`wait_429_window_secs`・`wait_429_min_samples`・`wait_429_max_ratio`・`wait_429_consecutive_threshold`・`wait_429_pause_secs`で確認できます。
-
-ログには現在・必要サンプル数、Reject率と目標、制限対象の2xx数、burst目標、適格窓数、負荷根拠、および`quiet_remaining_secs`・`burst_quiet_remaining_secs`・`rate_quiet_remaining_secs`・`burst_adjustment_remaining_secs`・`increase_remaining_secs`を併記します。複数の阻害条件がある場合は、一つのタイマーが満了しても他の条件を満たすまで回復しません。直前にburst拡張した場合は回復サンプルをリセットするため、同じ窓での推定上限の引き上げは行いません。
+`host_throttle_window`の`shadow_passed`、`shadow_passed_2xx`、`shadow_waited`、`shadow_rejected`は即時通過、即時通過後の2xx、待機後通過、拒否になる判定数です。`shadow_wait_ms`は予測待機時間の合計、`shadow_queue_peak`は最大待機数、`shadow_rate_per_second`は設定したレート、`shadow_tokens`は現在のトークン数です。`shadow_passed_responses`・`shadow_waited_responses`・`shadow_rejected_responses`は判定別の上流応答数、`shadow_passed_429`・`shadow_waited_429`・`shadow_rejected_429`はそのうちの429数です。判定時と応答時の窓が異なる場合もあるため、429率は要求判定数ではなく応答数を分母にします。項目名の`shadow`は、以前のシャドーモードの名残です。
 
 上流の404/410は正規化した元URL単位でネガティブキャッシュされ、異なる画像変換からの再取得も抑止します。期限切れエントリは返さず、Rangeリクエストと429を含むその他のステータスは保存しません。ヒットはリクエストログと`media_proxy_cache_requests_total`の`result=negative`、保持件数は定期統計ログの`negative_cache_entries`で確認できます。
 
@@ -388,7 +356,7 @@ provisioning後は `Media Proxy` フォルダーに `Media Proxy Overview` ダ�
 - **`recovery_drain_rate_per_second`: 2.5 / `recovery_drain_burst`: 5** — 回復後にキューにたまった要求を少しずつ送る
 - **`fail_open_on_wait_timeout`: true** — 待機上限まで送れなかった要求を、クールダウンが終わっていれば503にせず送る
 - **`observation_hosts`** — 429の多い`media.misskeyusercontent.com`と`opengraph.githubassets.com`を観測し、メトリクスでもホスト名を出す
-- **`proactive_hosts`** — `media.misskeyusercontent.com`に予防型の流量制御を適用する
+- **`proactive_hosts`** — `media.misskeyusercontent.com`に予防型の流量制御を適用する（`requests_per_second`: 0.6 / `burst`: 14の固定値）
 
 元画像キャッシュの保存先は、`compose.example.yml`の`source-cache`ボリュームのように永続化してください。
 
