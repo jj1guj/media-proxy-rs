@@ -175,11 +175,7 @@ source cacheは要求元URLをキーに200レスポンスの本文を保存し�
 
 上流429を受けたホストのクールダウン・回復中は、予防制御の対象かどうかにかかわらず、staleがあれば待機・上流送信を行わずstaleを返します。staleがなければ従来どおり回復キューで待機します。`host_throttle_window`の`stale_instead_of_cooldown`は、この理由でstaleを返した件数です。
 
-`host_throttle.proactive_state_path`にJSONファイルの保存先を指定すると、学習状態を永続化します。省略または`null`の場合は無効です。観測周期（`observation_interval_ms`）ごとと正常終了時に、安全レート・推定上限・burst・学習カウンター・回復用サンプル・回復タイマーを保存します。保存は一時ファイルへの書き込みと同期後の置換で行います。異常終了時には最後の保存以降の学習が失われる場合があります。
-
-再起動時は設定済みホストの有効な状態を復元し、`proactive_learning_restored`を出力します。停止中の時間は無429の学習時間に含めず、保存時点のタイマーから再開します。仮想トークンは0から開始し、実リクエストのキューやリアクティブ制御状態は復元しません。ファイル未作成時は設定の初期値を使います。破損・未対応バージョン・設定の安全境界に合わない状態は警告して初期値へフォールバックします。保存失敗も警告し、リクエスト処理は継続します。
-
-運用設定例の保存先は`/var/lib/media-proxy/proactive-state.json`です。コンテナ再作成後も残るよう、`compose.example.yml`の`proactive-state`ボリュームと同等の永続マウントを用意してください。実行ユーザーに保存先ディレクトリの書き込み権限が必要です。同じファイルを複数process・replicaで共有しないでください。初回導入時は既存のメモリ上の学習値を自動移行できないため、設定の初期値から開始します。
+学習状態は保存しません。再起動すると、設定の初期値から学習し直します。以前の`host_throttle.proactive_state_path`は使われず、設定されている場合は起動時に警告します。
 
 ```json
 "proactive_hosts": {
@@ -392,9 +388,9 @@ provisioning後は `Media Proxy` フォルダーに `Media Proxy Overview` ダ�
 - **`recovery_drain_rate_per_second`: 2.5 / `recovery_drain_burst`: 5** — 回復後にキューにたまった要求を少しずつ送る
 - **`fail_open_on_wait_timeout`: true** — 待機上限まで送れなかった要求を、クールダウンが終わっていれば503にせず送る
 - **`observation_hosts`** — 429の多い`media.misskeyusercontent.com`と`opengraph.githubassets.com`を観測し、メトリクスでもホスト名を出す
-- **`proactive_hosts`** — `media.misskeyusercontent.com`に予防型の流量制御を適用する。学習状態は`proactive_state_path`（`/var/lib/media-proxy/proactive-state.json`）に保存する
+- **`proactive_hosts`** — `media.misskeyusercontent.com`に予防型の流量制御を適用する
 
-元画像キャッシュと学習状態の保存先は、`compose.example.yml`の`source-cache`・`proactive-state`ボリュームのように永続化してください。
+元画像キャッシュの保存先は、`compose.example.yml`の`source-cache`ボリュームのように永続化してください。
 
 使い方:
 
