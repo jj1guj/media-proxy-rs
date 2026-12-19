@@ -2685,6 +2685,45 @@ fn init_otlp_metrics(config: &ConfigFile) -> Result<Option<SdkMeterProvider>, St
 
 	Ok(Some(provider))
 }
+/// 起動時に引き上げるファイルディスクリプタのソフトリミットの目標値。
+const OPEN_FILES_TARGET: u64 = 65_536;
+
+/// 引き上げ後のソフトリミット。引き上げる必要が無い(できない)ときは None。
+/// リミットの None は無制限を表す。
+fn raised_open_files_limit(soft: Option<u64>, hard: Option<u64>) -> Option<u64> {
+	let target = hard.map_or(OPEN_FILES_TARGET, |hard| hard.min(OPEN_FILES_TARGET));
+	soft.filter(|soft| *soft < target).map(|_| target)
+}
+
+/// ファイルディスクリプタのソフトリミットを引き上げる。
+/// コンテナの既定は 1024 のことが多く、多数のホストへの要求が一度に来ると、
+/// 上流への接続だけで使い切って新しい接続を受け付けられなくなるため。
+#[cfg(unix)]
+fn raise_open_files_limit() {
+	use rustix::process::{getrlimit, setrlimit, Resource, Rlimit};
+	let limit = getrlimit(Resource::Nofile);
+	if let Some(target) = raised_open_files_limit(limit.current, limit.maximum) {
+		let raised = Rlimit {
+			current: Some(target),
+			maximum: limit.maximum,
+		};
+		if let Err(error) = setrlimit(Resource::Nofile, raised) {
+			tracing::warn!(%error, "failed to raise the open files limit");
+		}
+	}
+	let current = getrlimit(Resource::Nofile).current;
+	if current.is_some_and(|current| current < OPEN_FILES_TARGET) {
+		tracing::warn!(
+			before = limit.current,
+			current,
+			target = OPEN_FILES_TARGET,
+			"open files limit is lower than the target; raise the hard limit if connections fail"
+		);
+	} else {
+		tracing::info!(before = limit.current, current, "open files limit");
+	}
+}
+
 fn main() {
 	let process_started = Instant::now();
 	tracing_subscriber::fmt()
@@ -2693,6 +2732,8 @@ fn main() {
 				.unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
 		)
 		.init();
+	#[cfg(unix)]
+	raise_open_files_limit();
 	let config_path = match std::env::var("MEDIA_PROXY_CONFIG_PATH") {
 		Ok(path) => {
 			if path.is_empty() {
@@ -6882,6 +6923,35 @@ impl futures::stream::Stream for PreDataStream {
 	}
 }
 
+#[cfg(test)]
+mod open_files_limit_tests {
+	use super::{raised_open_files_limit, OPEN_FILES_TARGET};
+
+	#[test]
+	fn raises_soft_limit_up_to_target_or_hard_limit() {
+		// コンテナの既定 (ソフト 1024、ハード 524288)。
+		assert_eq!(
+			raised_open_files_limit(Some(1_024), Some(524_288)),
+			Some(OPEN_FILES_TARGET)
+		);
+		assert_eq!(
+			raised_open_files_limit(Some(1_024), None),
+			Some(OPEN_FILES_TARGET)
+		);
+		// ハードリミットが低ければ、そこまで引き上げる。
+		assert_eq!(
+			raised_open_files_limit(Some(1_024), Some(4_096)),
+			Some(4_096)
+		);
+	}
+
+	#[test]
+	fn keeps_limits_that_need_no_change() {
+		assert_eq!(raised_open_files_limit(Some(1_048_576), None), None);
+		assert_eq!(raised_open_files_limit(None, None), None);
+		assert_eq!(raised_open_files_limit(Some(4_096), Some(4_096)), None);
+	}
+}
 #[cfg(test)]
 mod pre_data_stream_tests {
 	use super::*;

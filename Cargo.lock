@@ -2337,6 +2337,7 @@ dependencies = [
  "reqwest",
  "resvg",
  "rexif",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
