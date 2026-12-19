@@ -1,5 +1,5 @@
 use core::str;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::error::Error as _;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -47,176 +47,15 @@ fn default_host_throttle_observation_interval_ms() -> u64 {
 	10_000
 }
 
-const PROACTIVE_SHADOW_MIN_UTILIZATION: f64 = 0.8;
-const PROACTIVE_SHADOW_UNSAFE_RATE_MARGIN: f64 = 0.9;
-const PROACTIVE_SHADOW_REQUIRED_QUALIFIED_WINDOWS: u32 = 3;
-const PROACTIVE_SHADOW_FALLBACK_MIN_QUALIFIED_SAMPLES: u64 = 1_000;
-
-fn default_proactive_target_reject_ratio() -> f64 {
-	0.01
-}
-
-fn default_proactive_burst_recovery_quiet_period_secs() -> u64 {
-	21_600
-}
-
-fn default_proactive_rate_recovery_quiet_period_secs() -> u64 {
-	86_400
-}
-
-fn default_proactive_recovery_min_samples() -> u64 {
-	1_000
-}
-
-fn default_proactive_burst_increase_step() -> u32 {
-	1
-}
-
-fn default_proactive_estimated_limit_increase_step() -> f64 {
-	0.05
-}
-
-fn default_proactive_rate_probe_observation_secs() -> u64 {
-	3_600
-}
-
-fn default_proactive_burst_decrease_observation_secs() -> u64 {
-	1_800
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default)]
-struct Wait429Config {
-	window_secs: u64,
-	min_samples: u64,
-	max_ratio: f64,
-	consecutive_threshold: u64,
-	pause_secs: u64,
-}
-
-impl Default for Wait429Config {
-	fn default() -> Self {
-		Self {
-			window_secs: 300,
-			min_samples: 20,
-			max_ratio: 0.05,
-			consecutive_threshold: 3,
-			pause_secs: 300,
-		}
-	}
-}
-
-struct WaitResponseBucket {
-	started: Instant,
-	responses: u64,
-	rate_limited: u64,
-}
-
-#[derive(Default)]
-struct Wait429State {
-	buckets: VecDeque<WaitResponseBucket>,
-	consecutive: u64,
-	paused_until: Option<Instant>,
-}
-
-impl Wait429State {
-	fn counts(&self, now: Instant, config: &Wait429Config) -> (u64, u64) {
-		self.buckets
-			.iter()
-			.filter(|bucket| {
-				now.saturating_duration_since(bucket.started)
-					< Duration::from_secs(config.window_secs)
-			})
-			.fold((0_u64, 0_u64), |(responses, rate_limited), bucket| {
-				(
-					responses.saturating_add(bucket.responses),
-					rate_limited.saturating_add(bucket.rate_limited),
-				)
-			})
-	}
-
-	fn observe(&mut self, status: reqwest::StatusCode, now: Instant, config: &Wait429Config) {
-		while self.buckets.front().is_some_and(|bucket| {
-			now.saturating_duration_since(bucket.started) >= Duration::from_secs(config.window_secs)
-		}) {
-			self.buckets.pop_front();
-		}
-		if self.buckets.is_empty() {
-			self.consecutive = 0;
-		}
-		let rate_limited = status == reqwest::StatusCode::TOO_MANY_REQUESTS;
-		if self.buckets.back().is_none_or(|bucket| {
-			now.saturating_duration_since(bucket.started) >= Duration::from_secs(1)
-		}) {
-			self.buckets.push_back(WaitResponseBucket {
-				started: now,
-				responses: 0,
-				rate_limited: 0,
-			});
-		}
-		let bucket = self.buckets.back_mut().unwrap();
-		bucket.responses = bucket.responses.saturating_add(1);
-		bucket.rate_limited = bucket.rate_limited.saturating_add(u64::from(rate_limited));
-		self.consecutive = if rate_limited {
-			self.consecutive.saturating_add(1)
-		} else {
-			0
-		};
-		let (responses, limited) = self.counts(now, config);
-		if rate_limited
-			&& ((responses >= config.min_samples
-				&& limited as f64 / responses as f64 >= config.max_ratio)
-				|| self.consecutive >= config.consecutive_threshold)
-		{
-			self.paused_until = Some(now + Duration::from_secs(config.pause_secs));
-		}
-	}
-
-	fn pause_remaining(&self, now: Instant) -> Duration {
-		self.paused_until
-			.map_or(Duration::ZERO, |until| until.saturating_duration_since(now))
-	}
-}
-
-#[derive(Default, Serialize, Deserialize)]
-struct SavedWait429State {
-	buckets: VecDeque<(Duration, u64, u64)>,
-	consecutive: u64,
-	pause_remaining: Duration,
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct ProactiveHostConfig {
-	initial_requests_per_second: f64,
-	#[serde(default)]
-	initial_estimated_limit: Option<f64>,
-	min_requests_per_second: f64,
-	max_requests_per_second: f64,
+	/// Fixed rate of the proactive token bucket (requests per second).
+	requests_per_second: f64,
+	/// Fixed burst of the proactive token bucket.
 	burst: u32,
-	decrease_factor: f64,
-	increase_step: f64,
-	increase_interval_secs: u64,
-	quiet_period_secs: u64,
-	#[serde(default = "default_proactive_target_reject_ratio")]
-	target_reject_ratio: f64,
-	#[serde(default = "default_proactive_burst_recovery_quiet_period_secs")]
-	burst_recovery_quiet_period_secs: u64,
-	#[serde(default = "default_proactive_rate_recovery_quiet_period_secs")]
-	rate_recovery_quiet_period_secs: u64,
-	#[serde(default = "default_proactive_recovery_min_samples")]
-	recovery_min_samples: u64,
-	#[serde(default = "default_proactive_burst_increase_step")]
-	burst_increase_step: u32,
-	#[serde(default = "default_proactive_burst_decrease_observation_secs")]
-	burst_decrease_observation_secs: u64,
-	#[serde(default = "default_proactive_estimated_limit_increase_step")]
-	estimated_limit_increase_step: f64,
-	#[serde(default = "default_proactive_rate_probe_observation_secs")]
-	rate_probe_observation_secs: u64,
-	#[serde(default = "default_proactive_recovery_min_samples")]
-	rate_probe_min_samples: u64,
-	#[serde(default)]
-	wait_429: Wait429Config,
+	/// Keys of the removed rate/burst learner. Ignored, with a warning at startup.
+	#[serde(flatten, skip_serializing)]
+	removed_keys: HashMap<String, serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -233,8 +72,10 @@ struct HostThrottleConfig {
 	observation_interval_ms: u64,
 	#[serde(default)]
 	proactive_hosts: HashMap<String, ProactiveHostConfig>,
+	/// Removed: the proactive learning state is no longer persisted. Kept only to warn
+	/// when an old config still sets it.
 	#[serde(default)]
-	proactive_state_path: Option<PathBuf>,
+	proactive_state_path: Option<serde_json::Value>,
 	/// Pace for releasing requests queued during 429 recovery once it ends; 0 disables pacing.
 	#[serde(default)]
 	recovery_drain_rate_per_second: f64,
@@ -244,159 +85,6 @@ struct HostThrottleConfig {
 	/// answering 503, unless the host is still in its 429 cooldown.
 	#[serde(default)]
 	fail_open_on_wait_timeout: bool,
-}
-
-#[derive(Serialize, Deserialize)]
-struct ProactiveStateFile {
-	version: u32,
-	hosts: HashMap<String, SavedProactiveState>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct SavedRateProbeObservation {
-	elapsed: Option<Duration>,
-	initial_sample_count: u64,
-}
-
-#[derive(Serialize, Deserialize)]
-struct SavedProactiveState {
-	rate_per_second: f64,
-	estimated_limit: f64,
-	learned_burst: u32,
-	sample_count: u64,
-	qualified_sample_count: u64,
-	qualified_windows_since_increase: u32,
-	rate_limit_episodes: u64,
-	burst_samples: VecDeque<u32>,
-	recovery_sample_count: u64,
-	recovery_rejected: u64,
-	recovery_constrained_2xx: u64,
-	stable_elapsed: Duration,
-	burst_blocking_429_elapsed: Duration,
-	rate_blocking_429_elapsed: Duration,
-	increase_elapsed: Duration,
-	burst_adjustment_elapsed: Duration,
-	cooldown_remaining: Duration,
-	#[serde(default)]
-	wait_429: Option<SavedWait429State>,
-	#[serde(default)]
-	rate_probe: Option<SavedRateProbeObservation>,
-	#[serde(default)]
-	burst_low_target_elapsed: Option<Duration>,
-}
-
-impl SavedProactiveState {
-	fn capture(shadow: &ProactiveShadowState, now: Instant) -> Self {
-		Self {
-			rate_per_second: shadow.rate_per_second,
-			estimated_limit: shadow.estimated_limit,
-			learned_burst: shadow.learned_burst,
-			sample_count: shadow.sample_count,
-			qualified_sample_count: shadow.qualified_sample_count,
-			qualified_windows_since_increase: shadow.qualified_windows_since_increase,
-			rate_limit_episodes: shadow.rate_limit_episodes,
-			burst_samples: shadow.burst_samples.clone(),
-			recovery_sample_count: shadow.recovery_sample_count,
-			recovery_rejected: shadow.recovery_rejected,
-			recovery_constrained_2xx: shadow.recovery_constrained_2xx,
-			stable_elapsed: now.saturating_duration_since(shadow.stable_since),
-			burst_blocking_429_elapsed: now
-				.saturating_duration_since(shadow.last_burst_blocking_429),
-			rate_blocking_429_elapsed: now.saturating_duration_since(shadow.last_rate_blocking_429),
-			increase_elapsed: now.saturating_duration_since(shadow.last_increase),
-			burst_adjustment_elapsed: now.saturating_duration_since(shadow.last_burst_adjustment),
-			cooldown_remaining: shadow.cooldown_until.saturating_duration_since(now),
-			burst_low_target_elapsed: shadow
-				.burst_low_target_since
-				.map(|since| now.saturating_duration_since(since)),
-			rate_probe: shadow
-				.rate_probe
-				.as_ref()
-				.map(|probe| SavedRateProbeObservation {
-					elapsed: probe
-						.started
-						.map(|started| now.saturating_duration_since(started)),
-					initial_sample_count: probe.initial_sample_count,
-				}),
-			wait_429: Some(SavedWait429State {
-				buckets: shadow
-					.wait_429
-					.buckets
-					.iter()
-					.map(|bucket| {
-						(
-							now.saturating_duration_since(bucket.started),
-							bucket.responses,
-							bucket.rate_limited,
-						)
-					})
-					.collect(),
-				consecutive: shadow.wait_429.consecutive,
-				pause_remaining: shadow.wait_429.pause_remaining(now),
-			}),
-		}
-	}
-
-	fn restore(self, shadow: &mut ProactiveShadowState, now: Instant, wait_config: &Wait429Config) {
-		shadow.rate_per_second = self.rate_per_second;
-		shadow.estimated_limit = self.estimated_limit;
-		shadow.learned_burst = self.learned_burst;
-		shadow.tokens = 0.0;
-		shadow.sample_count = self.sample_count;
-		shadow.qualified_sample_count = self.qualified_sample_count;
-		shadow.qualified_windows_since_increase = self.qualified_windows_since_increase;
-		shadow.rate_limit_episodes = self.rate_limit_episodes;
-		shadow.burst_samples = self.burst_samples;
-		shadow.recovery_sample_count = self.recovery_sample_count;
-		shadow.recovery_rejected = self.recovery_rejected;
-		shadow.recovery_constrained_2xx = self.recovery_constrained_2xx;
-		shadow.stable_since = now.checked_sub(self.stable_elapsed).unwrap_or(now);
-		shadow.last_burst_blocking_429 = now
-			.checked_sub(self.burst_blocking_429_elapsed)
-			.unwrap_or(now);
-		shadow.last_rate_blocking_429 = now
-			.checked_sub(self.rate_blocking_429_elapsed)
-			.unwrap_or(now);
-		shadow.last_increase = now.checked_sub(self.increase_elapsed).unwrap_or(now);
-		shadow.last_burst_adjustment = now
-			.checked_sub(self.burst_adjustment_elapsed)
-			.unwrap_or(now);
-		shadow.cooldown_until = now.checked_add(self.cooldown_remaining).unwrap_or(now);
-		shadow.burst_low_target_since = self
-			.burst_low_target_elapsed
-			.and_then(|elapsed| now.checked_sub(elapsed));
-		shadow.rate_probe = self.rate_probe.map(|probe| RateProbeObservation {
-			started: probe.elapsed.and_then(|elapsed| now.checked_sub(elapsed)),
-			initial_sample_count: probe.initial_sample_count,
-		});
-		if let Some(saved) = self.wait_429 {
-			shadow.wait_429.buckets = saved
-				.buckets
-				.into_iter()
-				.filter(|(age, _, _)| *age < Duration::from_secs(wait_config.window_secs))
-				.filter_map(|(age, responses, rate_limited)| {
-					now.checked_sub(age).map(|started| WaitResponseBucket {
-						started,
-						responses,
-						rate_limited,
-					})
-				})
-				.collect();
-			shadow.wait_429.consecutive = if shadow.wait_429.buckets.is_empty() {
-				0
-			} else {
-				saved.consecutive
-			};
-			shadow.wait_429.paused_until = now.checked_add(
-				saved
-					.pause_remaining
-					.min(Duration::from_secs(wait_config.pause_secs)),
-			);
-		} else {
-			shadow.last_rate_blocking_429 = shadow.last_burst_blocking_429;
-			shadow.wait_429 = Wait429State::default();
-		}
-	}
 }
 
 #[derive(Default)]
@@ -433,48 +121,12 @@ struct HostThrottleWindow {
 	fail_open_429: u64,
 }
 
-struct RateProbeObservation {
-	started: Option<Instant>,
-	initial_sample_count: u64,
-}
-
-impl RateProbeObservation {
-	fn ready(&self, now: Instant, sample_count: u64, config: &ProactiveHostConfig) -> bool {
-		self.started.is_some_and(|started| {
-			now.saturating_duration_since(started)
-				>= Duration::from_secs(config.rate_probe_observation_secs)
-				&& sample_count.saturating_sub(self.initial_sample_count)
-					>= config.rate_probe_min_samples
-		})
-	}
-}
-
+/// Proactive token bucket with the configured fixed rate and burst.
 struct ProactiveShadowState {
 	rate_per_second: f64,
-	estimated_limit: f64,
-	learned_burst: u32,
+	burst: u32,
 	tokens: f64,
 	last_refill: Instant,
-	stable_since: Instant,
-	last_burst_blocking_429: Instant,
-	last_rate_blocking_429: Instant,
-	cooldown_until: Instant,
-	last_increase: Instant,
-	last_burst_adjustment: Instant,
-	sample_count: u64,
-	qualified_sample_count: u64,
-	qualified_windows_since_increase: u32,
-	rate_limit_episodes: u64,
-	burst_bucket_started: Instant,
-	burst_bucket_count: u32,
-	burst_samples: VecDeque<u32>,
-	recovery_sample_count: u64,
-	recovery_rejected: u64,
-	recovery_constrained_2xx: u64,
-	last_recovery_log: Option<Instant>,
-	wait_429: Wait429State,
-	rate_probe: Option<RateProbeObservation>,
-	burst_low_target_since: Option<Instant>,
 }
 
 struct HostThrottleState {
@@ -552,8 +204,6 @@ struct HostThrottle {
 	observation_interval: Duration,
 	proactive_hosts: HashMap<String, ProactiveHostConfig>,
 	states: AsyncMutex<HashMap<String, HostThrottleState>>,
-	proactive_state_path: Option<PathBuf>,
-	persistence_lock: AsyncMutex<()>,
 }
 
 struct HostThrottleObservation {
@@ -631,9 +281,11 @@ impl HostThrottle {
 		if config
 			.proactive_state_path
 			.as_ref()
-			.is_some_and(|path| path.as_os_str().is_empty())
+			.is_some_and(|path| !path.is_null())
 		{
-			return Err("host_throttle.proactive_state_path must not be empty".to_owned());
+			tracing::warn!(
+				"host_throttle.proactive_state_path is no longer used; the proactive learning state is not persisted"
+			);
 		}
 		let mut proactive_hosts = HashMap::with_capacity(config.proactive_hosts.len());
 		for (configured_host, proactive) in &config.proactive_hosts {
@@ -648,21 +300,9 @@ impl HostThrottle {
 					"host_throttle.proactive_hosts contains duplicate normalized host: {host}"
 				));
 			}
-			let initial_estimated_limit = proactive
-				.initial_estimated_limit
-				.unwrap_or(proactive.max_requests_per_second);
-			if !proactive.initial_requests_per_second.is_finite()
-				|| !initial_estimated_limit.is_finite()
-				|| !proactive.min_requests_per_second.is_finite()
-				|| !proactive.max_requests_per_second.is_finite()
-				|| proactive.min_requests_per_second <= 0.0
-				|| proactive.initial_requests_per_second < proactive.min_requests_per_second
-				|| proactive.initial_requests_per_second > proactive.max_requests_per_second
-				|| initial_estimated_limit < proactive.initial_requests_per_second
-				|| initial_estimated_limit > proactive.max_requests_per_second
-			{
+			if !proactive.requests_per_second.is_finite() || proactive.requests_per_second <= 0.0 {
 				return Err(format!(
-					"host_throttle.proactive_hosts.{host} rates must satisfy 0 < min <= initial <= initial estimated limit <= max"
+					"host_throttle.proactive_hosts.{host}.requests_per_second must be greater than 0"
 				));
 			}
 			if proactive.burst == 0 {
@@ -670,58 +310,15 @@ impl HostThrottle {
 					"host_throttle.proactive_hosts.{host}.burst must be greater than 0"
 				));
 			}
-			if !proactive.decrease_factor.is_finite()
-				|| proactive.decrease_factor <= 0.0
-				|| proactive.decrease_factor >= 1.0
-			{
-				return Err(format!(
-					"host_throttle.proactive_hosts.{host}.decrease_factor must be between 0 and 1"
-				));
-			}
-			if !proactive.increase_step.is_finite() || proactive.increase_step <= 0.0 {
-				return Err(format!(
-					"host_throttle.proactive_hosts.{host}.increase_step must be greater than 0"
-				));
-			}
-			if proactive.increase_interval_secs == 0 || proactive.quiet_period_secs == 0 {
-				return Err(format!(
-					"host_throttle.proactive_hosts.{host} intervals must be greater than 0"
-				));
-			}
-			if !proactive.target_reject_ratio.is_finite()
-				|| proactive.target_reject_ratio < 0.0
-				|| proactive.target_reject_ratio >= 1.0
-			{
-				return Err(format!(
-					"host_throttle.proactive_hosts.{host}.target_reject_ratio must be between 0 (inclusive) and 1 (exclusive)"
-				));
-			}
-			if proactive.burst_recovery_quiet_period_secs == 0
-				|| proactive.rate_recovery_quiet_period_secs == 0
-				|| proactive.recovery_min_samples == 0
-				|| proactive.burst_increase_step == 0
-				|| proactive.burst_decrease_observation_secs == 0
-				|| !proactive.estimated_limit_increase_step.is_finite()
-				|| proactive.estimated_limit_increase_step <= 0.0
-				|| proactive.rate_probe_observation_secs == 0
-				|| proactive.rate_probe_min_samples == 0
-			{
-				return Err(format!(
-					"host_throttle.proactive_hosts.{host} recovery settings must be greater than 0"
-				));
-			}
-			let wait = &proactive.wait_429;
-			if wait.window_secs == 0
-				|| wait.window_secs > 3_600
-				|| wait.min_samples == 0
-				|| !wait.max_ratio.is_finite()
-				|| wait.max_ratio <= 0.0
-				|| wait.max_ratio > 1.0
-				|| wait.consecutive_threshold == 0
-				|| wait.pause_secs == 0
-				|| wait.pause_secs > 86_400
-			{
-				return Err(format!("host_throttle.proactive_hosts.{host}.wait_429 requires window_secs in 1..=3600, positive sample and consecutive thresholds, max_ratio in (0, 1], and pause_secs in 1..=86400"));
+			if !proactive.removed_keys.is_empty() {
+				let mut keys: Vec<&str> =
+					proactive.removed_keys.keys().map(String::as_str).collect();
+				keys.sort_unstable();
+				tracing::warn!(
+					host,
+					keys = %keys.join(","),
+					"host_throttle.proactive_hosts has keys that are no longer used; the proactive rate and burst are fixed"
+				);
 			}
 			proactive_hosts.insert(host, proactive.clone());
 		}
@@ -746,126 +343,7 @@ impl HostThrottle {
 		throttle.recovery_drain_burst = f64::from(config.recovery_drain_burst);
 		throttle.fail_open_on_wait_timeout = config.fail_open_on_wait_timeout;
 		throttle.proactive_hosts = proactive_hosts;
-		throttle.proactive_state_path = config.proactive_state_path.clone();
-		throttle.restore_proactive_states();
 		Ok(throttle)
-	}
-
-	fn restore_proactive_states(&mut self) {
-		let Some(path) = self.proactive_state_path.as_ref() else {
-			return;
-		};
-		let saved = match std::fs::read(path) {
-			Ok(bytes) => serde_json::from_slice::<ProactiveStateFile>(&bytes)
-				.map_err(|error| error.to_string()),
-			Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
-			Err(error) => Err(error.to_string()),
-		};
-		let saved = match saved {
-			Ok(saved) if saved.version == 1 => saved,
-			Ok(_) => {
-				tracing::warn!(path = %path.display(), "unsupported proactive state version; using configured initial values");
-				return;
-			}
-			Err(error) => {
-				tracing::warn!(path = %path.display(), %error, "failed to load proactive state; using configured initial values");
-				return;
-			}
-		};
-		let now = Instant::now();
-		let mut states = HashMap::new();
-		for (host, saved) in saved.hosts {
-			let Some(config) = self.proactive_hosts.get(&host) else {
-				continue;
-			};
-			if !saved.rate_per_second.is_finite()
-				|| !saved.estimated_limit.is_finite()
-				|| saved.rate_per_second < config.min_requests_per_second
-				|| saved.rate_per_second > saved.estimated_limit
-				|| saved.estimated_limit > config.max_requests_per_second
-				|| saved.learned_burst == 0
-				|| u64::from(saved.learned_burst)
-					> (self.queue_capacity as u64).max(u64::from(config.burst))
-				|| saved.burst_samples.len() > 300
-				|| saved.qualified_sample_count > saved.sample_count
-				|| saved.recovery_rejected > saved.recovery_sample_count
-				|| saved
-					.rate_probe
-					.as_ref()
-					.is_some_and(|probe| probe.initial_sample_count > saved.sample_count)
-				|| saved.wait_429.as_ref().is_some_and(|wait| {
-					wait.buckets.len() > 3_601
-						|| wait
-							.buckets
-							.iter()
-							.any(|(_, responses, limited)| limited > responses)
-						|| wait
-							.buckets
-							.iter()
-							.zip(wait.buckets.iter().skip(1))
-							.any(|(older, newer)| older.0 < newer.0)
-				}) {
-				tracing::warn!(
-					host,
-					"invalid or incompatible proactive state; using configured initial values"
-				);
-				continue;
-			}
-			let state = self.state_for_host(&mut states, &host, now);
-			if let Some(shadow) = state.proactive_shadow.as_mut() {
-				saved.restore(shadow, now, &config.wait_429);
-				tracing::info!(
-					host,
-					safe_rate = shadow.rate_per_second,
-					estimated_limit = shadow.estimated_limit,
-					burst = shadow.learned_burst,
-					sample_count = shadow.sample_count,
-					qualified_sample_count = shadow.qualified_sample_count,
-					rate_limit_episodes = shadow.rate_limit_episodes,
-					"proactive_learning_restored"
-				);
-			}
-		}
-		self.states = AsyncMutex::new(states);
-	}
-
-	async fn persist_proactive_states(&self) -> std::io::Result<()> {
-		let Some(path) = self.proactive_state_path.as_ref() else {
-			return Ok(());
-		};
-		let _persistence = self.persistence_lock.lock().await;
-		let saved = {
-			let states = self.states.lock().await;
-			let now = Instant::now();
-			ProactiveStateFile {
-				version: 1,
-				hosts: states
-					.iter()
-					.filter_map(|(host, state)| {
-						state
-							.proactive_shadow
-							.as_ref()
-							.map(|shadow| (host.clone(), SavedProactiveState::capture(shadow, now)))
-					})
-					.collect(),
-			}
-		};
-		let bytes = serde_json::to_vec(&saved).map_err(std::io::Error::other)?;
-		let parent = path
-			.parent()
-			.filter(|parent| !parent.as_os_str().is_empty())
-			.unwrap_or(Path::new("."));
-		tokio::fs::create_dir_all(parent).await?;
-		let mut temporary = path.as_os_str().to_os_string();
-		temporary.push(".tmp");
-		let temporary = PathBuf::from(temporary);
-		let mut file = tokio::fs::File::create(&temporary).await?;
-		tokio::io::AsyncWriteExt::write_all(&mut file, &bytes).await?;
-		file.sync_all().await?;
-		drop(file);
-		tokio::fs::rename(&temporary, path).await?;
-		tokio::fs::File::open(parent).await?.sync_all().await?;
-		Ok(())
 	}
 
 	fn with_limits(
@@ -891,8 +369,6 @@ impl HostThrottle {
 			),
 			proactive_hosts: HashMap::new(),
 			states: AsyncMutex::new(HashMap::new()),
-			proactive_state_path: None,
-			persistence_lock: AsyncMutex::new(()),
 		}
 	}
 
@@ -932,51 +408,11 @@ impl HostThrottle {
 			.entry(host.to_owned())
 			.or_insert_with(|| HostThrottleState {
 				proactive_shadow: self.proactive_hosts.get(host).map(|config| {
-					let initial_estimated_limit = config
-						.initial_estimated_limit
-						.unwrap_or(config.max_requests_per_second);
-					tracing::info!(
-						host,
-						old_safe_rate = 0.0,
-						new_safe_rate = config.initial_requests_per_second,
-						old_estimated_limit = 0.0,
-						new_estimated_limit = initial_estimated_limit,
-						old_burst = 0,
-						new_burst = config.burst,
-						confidence = 0.0,
-						sample_count = 0,
-						qualified_sample_count = 0,
-						qualified_windows_since_increase = 0,
-						rate_limit_episodes = 0,
-						reason = "initialized",
-						"proactive_learning_adjusted"
-					);
 					ProactiveShadowState {
-						rate_per_second: config.initial_requests_per_second,
-						estimated_limit: initial_estimated_limit,
-						learned_burst: config.burst,
+						rate_per_second: config.requests_per_second,
+						burst: config.burst,
 						tokens: f64::from(config.burst),
 						last_refill: now,
-						stable_since: now,
-						last_burst_blocking_429: now,
-						last_rate_blocking_429: now,
-						cooldown_until: now,
-						last_increase: now,
-						last_burst_adjustment: now,
-						sample_count: 0,
-						qualified_sample_count: 0,
-						qualified_windows_since_increase: 0,
-						rate_limit_episodes: 0,
-						burst_bucket_started: now,
-						burst_bucket_count: 0,
-						burst_samples: VecDeque::with_capacity(300),
-						recovery_sample_count: 0,
-						recovery_rejected: 0,
-						recovery_constrained_2xx: 0,
-						last_recovery_log: None,
-						wait_429: Wait429State::default(),
-						rate_probe: None,
-						burst_low_target_since: None,
 					}
 				}),
 				tokens: self.burst,
@@ -1078,452 +514,6 @@ impl HostThrottle {
 		}
 	}
 
-	fn proactive_confidence(shadow: &ProactiveShadowState) -> f64 {
-		let sample_confidence = (shadow.qualified_sample_count as f64 / 10_000.0).min(1.0);
-		let episode_confidence = (shadow.rate_limit_episodes as f64 / 20.0).min(1.0);
-		sample_confidence * (0.25 + 0.75 * episode_confidence)
-	}
-
-	fn log_proactive_adjustment(
-		host: &str,
-		shadow: &ProactiveShadowState,
-		old_rate: f64,
-		old_estimated_limit: f64,
-		old_burst: u32,
-		reason: &'static str,
-	) {
-		if old_rate == shadow.rate_per_second
-			&& old_estimated_limit == shadow.estimated_limit
-			&& old_burst == shadow.learned_burst
-		{
-			return;
-		}
-		tracing::info!(
-			host,
-			old_safe_rate = old_rate,
-			new_safe_rate = shadow.rate_per_second,
-			old_estimated_limit,
-			new_estimated_limit = shadow.estimated_limit,
-			old_burst,
-			new_burst = shadow.learned_burst,
-			confidence = Self::proactive_confidence(shadow),
-			sample_count = shadow.sample_count,
-			qualified_sample_count = shadow.qualified_sample_count,
-			qualified_windows_since_increase = shadow.qualified_windows_since_increase,
-			rate_limit_episodes = shadow.rate_limit_episodes,
-			reason,
-			"proactive_learning_adjusted"
-		);
-	}
-
-	fn push_burst_sample(shadow: &mut ProactiveShadowState, sample: u32) {
-		if sample == 0 {
-			return;
-		}
-		if shadow.burst_samples.len() == 300 {
-			shadow.burst_samples.pop_front();
-		}
-		shadow.burst_samples.push_back(sample);
-	}
-
-	fn log_proactive_recovery_deferred(
-		host: &str,
-		shadow: &mut ProactiveShadowState,
-		config: &ProactiveHostConfig,
-		window: &HostThrottleWindow,
-		now: Instant,
-		observed_burst_target: u32,
-		has_load_evidence: bool,
-	) {
-		let decisions = window
-			.shadow_passed
-			.saturating_add(window.shadow_waited)
-			.saturating_add(window.shadow_rejected);
-		let has_activity = decisions > 0
-			|| window.shadow_passed_responses > 0
-			|| window.shadow_waited_responses > 0
-			|| window.shadow_rejected_responses > 0
-			|| window.shadow_passed_2xx > 0
-			|| window.shadow_waited_2xx > 0
-			|| window.shadow_rejected_2xx > 0
-			|| window.responses_429 > 0;
-		if !has_activity
-			|| shadow
-				.last_recovery_log
-				.is_some_and(|last| now.saturating_duration_since(last) < Duration::from_secs(60))
-		{
-			return;
-		}
-		let quiet_remaining = Duration::from_secs(config.quiet_period_secs)
-			.saturating_sub(now.saturating_duration_since(shadow.stable_since));
-		let burst_quiet_remaining = Duration::from_secs(config.burst_recovery_quiet_period_secs)
-			.saturating_sub(now.saturating_duration_since(shadow.last_burst_blocking_429));
-		let rate_quiet_remaining = Duration::from_secs(config.rate_recovery_quiet_period_secs)
-			.saturating_sub(now.saturating_duration_since(shadow.last_rate_blocking_429));
-		let burst_adjustment_remaining = Duration::from_secs(config.increase_interval_secs)
-			.saturating_sub(now.saturating_duration_since(shadow.last_burst_adjustment));
-		let increase_remaining = Duration::from_secs(config.increase_interval_secs)
-			.saturating_sub(now.saturating_duration_since(shadow.last_increase));
-		let reject_ratio = if shadow.recovery_sample_count == 0 {
-			0.0
-		} else {
-			shadow.recovery_rejected as f64 / shadow.recovery_sample_count as f64
-		};
-		let mut common = Vec::new();
-		if !quiet_remaining.is_zero() {
-			common.push("quiet_period");
-		}
-		if shadow.recovery_sample_count < config.recovery_min_samples {
-			common.push("insufficient_recovery_samples");
-		}
-		if reject_ratio <= config.target_reject_ratio {
-			common.push("reject_pressure_below_target");
-		}
-		if shadow.recovery_constrained_2xx == 0 {
-			common.push("no_constrained_2xx");
-		}
-		let mut burst_blockers = common.clone();
-		if shadow.burst_samples.len() < 10 {
-			burst_blockers.push("insufficient_burst_samples");
-		}
-		if !burst_quiet_remaining.is_zero() {
-			burst_blockers.push("burst_429_quiet_period");
-		}
-		if !burst_adjustment_remaining.is_zero() {
-			burst_blockers.push("burst_adjustment_interval");
-		}
-		if shadow.burst_samples.len() >= 10 && observed_burst_target <= shadow.learned_burst {
-			burst_blockers.push("burst_target_reached");
-		}
-		let mut rate_blockers = common;
-		let mut decrease_blockers = Vec::new();
-		if !quiet_remaining.is_zero() {
-			decrease_blockers.push("quiet_period");
-		}
-		if shadow.burst_samples.len() < 60 {
-			decrease_blockers.push("insufficient_burst_samples");
-		}
-		if observed_burst_target.saturating_add(2) >= shadow.learned_burst {
-			decrease_blockers.push("burst_target_not_low");
-		}
-		if !burst_adjustment_remaining.is_zero() {
-			decrease_blockers.push("burst_adjustment_interval");
-		}
-		let decrease_remaining = if shadow.burst_samples.len() >= 60
-			&& observed_burst_target.saturating_add(2) < shadow.learned_burst
-		{
-			Duration::from_secs(config.burst_decrease_observation_secs).saturating_sub(
-				shadow
-					.burst_low_target_since
-					.map_or(Duration::ZERO, |since| now.saturating_duration_since(since)),
-			)
-		} else {
-			Duration::ZERO
-		};
-		if !decrease_remaining.is_zero() {
-			decrease_blockers.push("burst_decrease_observation_period");
-		}
-		if observed_burst_target > shadow.learned_burst {
-			rate_blockers.push("burst_recovery_pending");
-		}
-		if !rate_quiet_remaining.is_zero() {
-			rate_blockers.push("rate_429_quiet_period");
-		}
-		if !shadow.wait_429.pause_remaining(now).is_zero() {
-			rate_blockers.push("wait_429_short_term_pause");
-		}
-		let (probe_pending, probe_remaining, probe_samples) =
-			shadow
-				.rate_probe
-				.as_ref()
-				.map_or((false, Duration::ZERO, 0), |probe| {
-					let elapsed = probe.started.map_or(Duration::ZERO, |started| {
-						now.saturating_duration_since(started)
-					});
-					let samples = if probe.started.is_some() {
-						shadow
-							.sample_count
-							.saturating_sub(probe.initial_sample_count)
-					} else {
-						0
-					};
-					(
-						probe.started.is_none(),
-						Duration::from_secs(config.rate_probe_observation_secs)
-							.saturating_sub(elapsed),
-						samples,
-					)
-				});
-		if probe_pending {
-			rate_blockers.push("rate_probe_target_pending");
-		} else if shadow.rate_probe.is_some() {
-			if !probe_remaining.is_zero() {
-				rate_blockers.push("rate_probe_observation_period");
-			}
-			if probe_samples < config.rate_probe_min_samples {
-				rate_blockers.push("insufficient_rate_probe_samples");
-			}
-		}
-		if shadow.estimated_limit >= config.max_requests_per_second {
-			rate_blockers.push("max_rate_reached");
-		}
-		let mut safe_rate_blockers = Vec::new();
-		if !quiet_remaining.is_zero() {
-			safe_rate_blockers.push("quiet_period");
-		}
-		if window.shadow_passed_2xx == 0 {
-			safe_rate_blockers.push("no_passed_2xx");
-		}
-		if !has_load_evidence {
-			safe_rate_blockers.push("no_load_evidence");
-		}
-		if shadow.qualified_windows_since_increase < PROACTIVE_SHADOW_REQUIRED_QUALIFIED_WINDOWS {
-			safe_rate_blockers.push("insufficient_qualified_windows");
-		}
-		if !increase_remaining.is_zero() {
-			safe_rate_blockers.push("increase_interval");
-		}
-		if shadow.rate_per_second >= shadow.estimated_limit {
-			safe_rate_blockers.push("estimated_limit_reached");
-		}
-		if shadow.rate_per_second >= config.max_requests_per_second {
-			safe_rate_blockers.push("max_rate_reached");
-		}
-		let reasons = |blockers: Vec<&str>| {
-			if blockers.is_empty() {
-				"eligible".to_owned()
-			} else {
-				blockers.join(",")
-			}
-		};
-		let (wait_responses, wait_429_responses) = shadow.wait_429.counts(now, &config.wait_429);
-		tracing::info!(
-			host,
-			phase = "before_adjustment",
-			burst_blockers = %reasons(burst_blockers),
-			burst_decrease_blockers = %reasons(decrease_blockers),
-			burst_decrease_pending = shadow.burst_low_target_since.is_some(),
-			burst_decrease_remaining_secs = decrease_remaining.as_secs_f64(),
-			burst_decrease_observation_secs = config.burst_decrease_observation_secs,
-			rate_limit_blockers = %reasons(rate_blockers),
-			safe_rate_blockers = %reasons(safe_rate_blockers),
-			safe_rate = shadow.rate_per_second,
-			estimated_limit = shadow.estimated_limit,
-			max_rate = config.max_requests_per_second,
-			learned_burst = shadow.learned_burst,
-			observed_burst_target,
-			recovery_sample_count = shadow.recovery_sample_count,
-			recovery_min_samples = config.recovery_min_samples,
-			reject_ratio,
-			target_reject_ratio = config.target_reject_ratio,
-			constrained_2xx = shadow.recovery_constrained_2xx,
-			burst_sample_count = shadow.burst_samples.len(),
-			qualified_windows = shadow.qualified_windows_since_increase,
-			required_qualified_windows = PROACTIVE_SHADOW_REQUIRED_QUALIFIED_WINDOWS,
-			passed_2xx = window.shadow_passed_2xx,
-			has_load_evidence,
-			quiet_remaining_secs = quiet_remaining.as_secs_f64(),
-			burst_quiet_remaining_secs = burst_quiet_remaining.as_secs_f64(),
-			rate_quiet_remaining_secs = rate_quiet_remaining.as_secs_f64(),
-			burst_adjustment_remaining_secs = burst_adjustment_remaining.as_secs_f64(),
-			increase_remaining_secs = increase_remaining.as_secs_f64(),
-			wait_response_count = wait_responses,
-			wait_429_count = wait_429_responses,
-			wait_429_ratio = if wait_responses == 0 { 0.0 } else { wait_429_responses as f64 / wait_responses as f64 },
-			wait_429_consecutive = if wait_responses == 0 { 0 } else { shadow.wait_429.consecutive },
-			wait_429_pause_remaining_secs = shadow.wait_429.pause_remaining(now).as_secs_f64(),
-			wait_429_window_secs = config.wait_429.window_secs,
-			wait_429_min_samples = config.wait_429.min_samples,
-			wait_429_max_ratio = config.wait_429.max_ratio,
-			wait_429_consecutive_threshold = config.wait_429.consecutive_threshold,
-			wait_429_pause_secs = config.wait_429.pause_secs,
-			rate_probe_active = shadow.rate_probe.is_some(),
-			rate_probe_target_pending = probe_pending,
-			rate_probe_remaining_secs = probe_remaining.as_secs_f64(),
-			rate_probe_new_samples = probe_samples,
-			rate_probe_min_samples = config.rate_probe_min_samples,
-			rate_probe_observation_secs = config.rate_probe_observation_secs,
-			"proactive_recovery_deferred"
-		);
-		shadow.last_recovery_log = Some(now);
-	}
-
-	fn adapt_proactive_shadow_window(
-		host: &str,
-		state: &mut HostThrottleState,
-		config: &ProactiveHostConfig,
-		window: &HostThrottleWindow,
-		now: Instant,
-		queue_capacity: usize,
-		observation_interval: Duration,
-	) {
-		let Some(shadow) = &mut state.proactive_shadow else {
-			return;
-		};
-		if now.duration_since(shadow.burst_bucket_started) >= Duration::from_secs(1) {
-			Self::push_burst_sample(shadow, shadow.burst_bucket_count);
-			shadow.burst_bucket_started = now;
-			shadow.burst_bucket_count = 0;
-		}
-
-		let decisions = window
-			.shadow_passed
-			.saturating_add(window.shadow_waited)
-			.saturating_add(window.shadow_rejected);
-		let constrained = window.shadow_waited.saturating_add(window.shadow_rejected);
-		let available_requests = shadow.rate_per_second * observation_interval.as_secs_f64();
-		let utilization = if available_requests <= f64::EPSILON {
-			0.0
-		} else {
-			decisions as f64 / available_requests
-		};
-		let has_load_evidence = constrained > 0 || utilization >= PROACTIVE_SHADOW_MIN_UTILIZATION;
-		shadow.recovery_sample_count = shadow.recovery_sample_count.saturating_add(decisions);
-		shadow.recovery_rejected = shadow
-			.recovery_rejected
-			.saturating_add(window.shadow_rejected);
-		shadow.recovery_constrained_2xx = shadow
-			.recovery_constrained_2xx
-			.saturating_add(window.shadow_waited_2xx)
-			.saturating_add(window.shadow_rejected_2xx);
-		if has_load_evidence {
-			shadow.qualified_sample_count = shadow
-				.qualified_sample_count
-				.saturating_add(window.shadow_passed_2xx);
-			if window.shadow_passed_2xx > 0 {
-				shadow.qualified_windows_since_increase =
-					shadow.qualified_windows_since_increase.saturating_add(1);
-			}
-		}
-
-		let max_burst = u32::try_from(queue_capacity).unwrap_or(u32::MAX).max(1);
-		let observed_burst_target = if shadow.burst_samples.len() >= 10 {
-			let mut samples: Vec<u32> = shadow.burst_samples.iter().copied().collect();
-			samples.sort_unstable();
-			let index = ((samples.len() - 1) * 95) / 100;
-			((f64::from(samples[index]) * 1.25).ceil() as u32).clamp(1, max_burst)
-		} else {
-			shadow.learned_burst
-		};
-		if shadow.burst_samples.len() >= 60
-			&& observed_burst_target.saturating_add(2) < shadow.learned_burst
-		{
-			shadow.burst_low_target_since.get_or_insert(now);
-		} else {
-			shadow.burst_low_target_since = None;
-		}
-		Self::log_proactive_recovery_deferred(
-			host,
-			shadow,
-			config,
-			window,
-			now,
-			observed_burst_target,
-			has_load_evidence,
-		);
-		if now.duration_since(shadow.stable_since) < Duration::from_secs(config.quiet_period_secs) {
-			return;
-		}
-		let old_rate = shadow.rate_per_second;
-		let old_estimated_limit = shadow.estimated_limit;
-		let old_burst = shadow.learned_burst;
-		let mut reason = "stable_increase";
-		let adjustment_interval = Duration::from_secs(config.increase_interval_secs);
-		let reject_ratio = if shadow.recovery_sample_count == 0 {
-			0.0
-		} else {
-			shadow.recovery_rejected as f64 / shadow.recovery_sample_count as f64
-		};
-		let has_reject_pressure = shadow.recovery_sample_count >= config.recovery_min_samples
-			&& reject_ratio > config.target_reject_ratio
-			&& shadow.recovery_constrained_2xx > 0;
-		if shadow.burst_samples.len() >= 10 {
-			if has_reject_pressure
-				&& now.duration_since(shadow.last_burst_blocking_429)
-					>= Duration::from_secs(config.burst_recovery_quiet_period_secs)
-				&& now.duration_since(shadow.last_burst_adjustment) >= adjustment_interval
-				&& observed_burst_target > shadow.learned_burst
-			{
-				shadow.learned_burst = shadow
-					.learned_burst
-					.saturating_add(config.burst_increase_step)
-					.min(observed_burst_target)
-					.min(max_burst);
-				shadow.last_burst_adjustment = now;
-				shadow.burst_low_target_since = None;
-				shadow.recovery_sample_count = 0;
-				shadow.recovery_rejected = 0;
-				shadow.recovery_constrained_2xx = 0;
-				reason = "reject_pressure_burst_probe";
-			} else if shadow.burst_samples.len() >= 60
-				&& now.duration_since(shadow.last_burst_adjustment) >= adjustment_interval
-				&& observed_burst_target.saturating_add(2) < shadow.learned_burst
-				&& shadow.burst_low_target_since.is_some_and(|since| {
-					now.saturating_duration_since(since)
-						>= Duration::from_secs(config.burst_decrease_observation_secs)
-				}) {
-				shadow.learned_burst = shadow.learned_burst.saturating_sub(1).max(1);
-				shadow.last_burst_adjustment = now;
-				shadow.burst_low_target_since = None;
-				reason = "observed_burst";
-			}
-		}
-
-		if has_reject_pressure
-			&& shadow.recovery_sample_count >= config.recovery_min_samples
-			&& observed_burst_target <= shadow.learned_burst
-			&& now.duration_since(shadow.last_rate_blocking_429)
-				>= Duration::from_secs(config.rate_recovery_quiet_period_secs)
-			&& shadow.wait_429.pause_remaining(now).is_zero()
-			&& shadow
-				.rate_probe
-				.as_ref()
-				.is_none_or(|probe| probe.ready(now, shadow.sample_count, config))
-			&& shadow.estimated_limit < config.max_requests_per_second
-		{
-			shadow.estimated_limit = (shadow.estimated_limit
-				+ config.estimated_limit_increase_step)
-				.min(config.max_requests_per_second);
-			shadow.rate_probe = Some(RateProbeObservation {
-				started: None,
-				initial_sample_count: shadow.sample_count,
-			});
-			shadow.recovery_sample_count = 0;
-			shadow.recovery_rejected = 0;
-			shadow.recovery_constrained_2xx = 0;
-			reason = "reject_pressure_rate_probe";
-		}
-
-		if window.shadow_passed_2xx > 0
-			&& has_load_evidence
-			&& shadow.qualified_windows_since_increase
-				>= PROACTIVE_SHADOW_REQUIRED_QUALIFIED_WINDOWS
-			&& now.duration_since(shadow.last_increase) >= adjustment_interval
-		{
-			shadow.rate_per_second = (shadow.rate_per_second + config.increase_step)
-				.min(shadow.estimated_limit)
-				.min(config.max_requests_per_second);
-			shadow.last_increase = now;
-			shadow.qualified_windows_since_increase = 0;
-		}
-
-		shadow.tokens = shadow.tokens.min(f64::from(shadow.learned_burst));
-		if let Some(probe) = shadow.rate_probe.as_mut() {
-			if probe.started.is_none() && shadow.rate_per_second >= shadow.estimated_limit {
-				probe.started = Some(now);
-				probe.initial_sample_count = shadow.sample_count;
-			}
-		}
-		Self::log_proactive_adjustment(
-			host,
-			shadow,
-			old_rate,
-			old_estimated_limit,
-			old_burst,
-			reason,
-		);
-	}
-
 	fn observe_proactive_shadow_request(
 		state: &mut HostThrottleState,
 		now: Instant,
@@ -1533,18 +523,11 @@ impl HostThrottle {
 		let (Some(shadow), window) = (&mut state.proactive_shadow, &mut state.window) else {
 			return None;
 		};
-		shadow.sample_count = shadow.sample_count.saturating_add(1);
-		if now.duration_since(shadow.burst_bucket_started) >= Duration::from_secs(1) {
-			Self::push_burst_sample(shadow, shadow.burst_bucket_count);
-			shadow.burst_bucket_started = now;
-			shadow.burst_bucket_count = 0;
-		}
-		shadow.burst_bucket_count = shadow.burst_bucket_count.saturating_add(1);
 		let refill_seconds = now
 			.saturating_duration_since(shadow.last_refill)
 			.as_secs_f64();
-		shadow.tokens = (shadow.tokens + refill_seconds * shadow.rate_per_second)
-			.min(f64::from(shadow.learned_burst));
+		shadow.tokens =
+			(shadow.tokens + refill_seconds * shadow.rate_per_second).min(f64::from(shadow.burst));
 		shadow.last_refill = now;
 
 		if shadow.tokens >= 1.0 {
@@ -1573,29 +556,26 @@ impl HostThrottle {
 	}
 
 	fn observe_proactive_shadow_response(
-		host: &str,
 		state: &mut HostThrottleState,
-		config: &ProactiveHostConfig,
 		status: reqwest::StatusCode,
-		now: Instant,
-		incident_cooldown: Duration,
 		decision: Option<ProactiveShadowDecision>,
 	) {
-		if decision.is_none() {
-			return;
-		}
-		let (responses, rate_limited) = match decision {
+		let window = &mut state.window;
+		let (responses, rate_limited, success) = match decision {
 			Some(ProactiveShadowDecision::Pass) => (
-				&mut state.window.shadow_passed_responses,
-				&mut state.window.shadow_passed_429,
+				&mut window.shadow_passed_responses,
+				&mut window.shadow_passed_429,
+				&mut window.shadow_passed_2xx,
 			),
 			Some(ProactiveShadowDecision::Wait) => (
-				&mut state.window.shadow_waited_responses,
-				&mut state.window.shadow_waited_429,
+				&mut window.shadow_waited_responses,
+				&mut window.shadow_waited_429,
+				&mut window.shadow_waited_2xx,
 			),
 			Some(ProactiveShadowDecision::Reject) => (
-				&mut state.window.shadow_rejected_responses,
-				&mut state.window.shadow_rejected_429,
+				&mut window.shadow_rejected_responses,
+				&mut window.shadow_rejected_429,
+				&mut window.shadow_rejected_2xx,
 			),
 			None => return,
 		};
@@ -1604,71 +584,7 @@ impl HostThrottle {
 			*rate_limited = rate_limited.saturating_add(1);
 		}
 		if status.is_success() {
-			match decision {
-				Some(ProactiveShadowDecision::Pass) => {
-					state.window.shadow_passed_2xx =
-						state.window.shadow_passed_2xx.saturating_add(1);
-				}
-				Some(ProactiveShadowDecision::Wait) => {
-					state.window.shadow_waited_2xx =
-						state.window.shadow_waited_2xx.saturating_add(1);
-				}
-				Some(ProactiveShadowDecision::Reject) => {
-					state.window.shadow_rejected_2xx =
-						state.window.shadow_rejected_2xx.saturating_add(1);
-				}
-				None => {}
-			}
-		}
-		let Some(shadow) = &mut state.proactive_shadow else {
-			return;
-		};
-		if decision == Some(ProactiveShadowDecision::Wait) {
-			shadow.wait_429.observe(status, now, &config.wait_429);
-			return;
-		}
-		if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-			if decision != Some(ProactiveShadowDecision::Pass) {
-				return;
-			}
-			shadow.last_burst_blocking_429 = now;
-			shadow.last_rate_blocking_429 = now;
-			shadow.rate_probe = None;
-			shadow.burst_low_target_since = None;
-			shadow.stable_since = now;
-			shadow.recovery_sample_count = 0;
-			shadow.recovery_rejected = 0;
-			shadow.recovery_constrained_2xx = 0;
-			shadow.burst_samples.clear();
-			if now >= shadow.cooldown_until {
-				let old_rate = shadow.rate_per_second;
-				let old_estimated_limit = shadow.estimated_limit;
-				let old_burst = shadow.learned_burst;
-				shadow.rate_per_second = (shadow.rate_per_second * config.decrease_factor)
-					.max(config.min_requests_per_second);
-				shadow.estimated_limit = shadow
-					.estimated_limit
-					.min(old_rate * PROACTIVE_SHADOW_UNSAFE_RATE_MARGIN)
-					.max(config.min_requests_per_second);
-				shadow.learned_burst = ((f64::from(shadow.learned_burst) * config.decrease_factor)
-					.floor() as u32)
-					.max(1);
-				shadow.tokens = 0.0;
-				shadow.last_refill = now;
-				shadow.cooldown_until = now + incident_cooldown;
-				shadow.last_burst_adjustment = now;
-				shadow.rate_limit_episodes = shadow.rate_limit_episodes.saturating_add(1);
-				shadow.qualified_windows_since_increase = 0;
-				shadow.burst_samples.clear();
-				Self::log_proactive_adjustment(
-					host,
-					shadow,
-					old_rate,
-					old_estimated_limit,
-					old_burst,
-					"upstream_429",
-				);
-			}
+			*success = success.saturating_add(1);
 		}
 	}
 
@@ -1681,17 +597,6 @@ impl HostThrottle {
 				continue;
 			};
 			let window = std::mem::take(&mut state.window);
-			if let Some(config) = self.proactive_hosts.get(host) {
-				Self::adapt_proactive_shadow_window(
-					host,
-					state,
-					config,
-					&window,
-					now,
-					self.queue_capacity,
-					self.observation_interval,
-				);
-			}
 			let queue_depth = self.queue_capacity - state.queue_slots.available_permits();
 			let has_activity = window.sends > 0
 				|| window.shadow_passed_responses > 0
@@ -1764,9 +669,6 @@ impl HostThrottle {
 			});
 		}
 		drop(states);
-		if let Err(error) = self.persist_proactive_states().await {
-			tracing::warn!(%error, "failed to persist proactive learning state");
-		}
 		observations
 	}
 
@@ -1800,11 +702,10 @@ impl HostThrottle {
 	}
 
 	fn deadline_fallback_rate(&self, state: &HostThrottleState) -> f64 {
-		let shadow_rate = state.proactive_shadow.as_ref().and_then(|shadow| {
-			(shadow.qualified_sample_count >= PROACTIVE_SHADOW_FALLBACK_MIN_QUALIFIED_SAMPLES
-				&& shadow.rate_limit_episodes > 0)
-				.then_some(shadow.rate_per_second)
-		});
+		let shadow_rate = state
+			.proactive_shadow
+			.as_ref()
+			.map(|shadow| shadow.rate_per_second);
 		self.max_rate_per_second
 			.min(state.rate_per_second)
 			.min(shadow_rate.unwrap_or(f64::INFINITY))
@@ -2228,20 +1129,9 @@ impl HostThrottle {
 
 		let mut states = self.states.lock().await;
 		let now = Instant::now();
-		let proactive_config = self.proactive_hosts.get(&host).cloned();
 		let state = self.state_for_host(&mut states, &host, now);
 		state.last_seen = now;
-		if let Some(config) = &proactive_config {
-			Self::observe_proactive_shadow_response(
-				&host,
-				state,
-				config,
-				status,
-				now,
-				parse_retry_after(headers).unwrap_or(HOST_THROTTLE_FALLBACK_COOLDOWN),
-				shadow_decision,
-			);
-		}
+		Self::observe_proactive_shadow_response(state, status, shadow_decision);
 		if status.is_success() {
 			state.window.responses_2xx = state.window.responses_2xx.saturating_add(1);
 		} else if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
@@ -3795,6 +2685,45 @@ fn init_otlp_metrics(config: &ConfigFile) -> Result<Option<SdkMeterProvider>, St
 
 	Ok(Some(provider))
 }
+/// 起動時に引き上げるファイルディスクリプタのソフトリミットの目標値。
+const OPEN_FILES_TARGET: u64 = 65_536;
+
+/// 引き上げ後のソフトリミット。引き上げる必要が無い(できない)ときは None。
+/// リミットの None は無制限を表す。
+fn raised_open_files_limit(soft: Option<u64>, hard: Option<u64>) -> Option<u64> {
+	let target = hard.map_or(OPEN_FILES_TARGET, |hard| hard.min(OPEN_FILES_TARGET));
+	soft.filter(|soft| *soft < target).map(|_| target)
+}
+
+/// ファイルディスクリプタのソフトリミットを引き上げる。
+/// コンテナの既定は 1024 のことが多く、多数のホストへの要求が一度に来ると、
+/// 上流への接続だけで使い切って新しい接続を受け付けられなくなるため。
+#[cfg(unix)]
+fn raise_open_files_limit() {
+	use rustix::process::{getrlimit, setrlimit, Resource, Rlimit};
+	let limit = getrlimit(Resource::Nofile);
+	if let Some(target) = raised_open_files_limit(limit.current, limit.maximum) {
+		let raised = Rlimit {
+			current: Some(target),
+			maximum: limit.maximum,
+		};
+		if let Err(error) = setrlimit(Resource::Nofile, raised) {
+			tracing::warn!(%error, "failed to raise the open files limit");
+		}
+	}
+	let current = getrlimit(Resource::Nofile).current;
+	if current.is_some_and(|current| current < OPEN_FILES_TARGET) {
+		tracing::warn!(
+			before = limit.current,
+			current,
+			target = OPEN_FILES_TARGET,
+			"open files limit is lower than the target; raise the hard limit if connections fail"
+		);
+	} else {
+		tracing::info!(before = limit.current, current, "open files limit");
+	}
+}
+
 fn main() {
 	let process_started = Instant::now();
 	tracing_subscriber::fmt()
@@ -3803,6 +2732,8 @@ fn main() {
 				.unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
 		)
 		.init();
+	#[cfg(unix)]
+	raise_open_files_limit();
 	let config_path = match std::env::var("MEDIA_PROXY_CONFIG_PATH") {
 		Ok(path) => {
 			if path.is_empty() {
@@ -7993,6 +6924,35 @@ impl futures::stream::Stream for PreDataStream {
 }
 
 #[cfg(test)]
+mod open_files_limit_tests {
+	use super::{raised_open_files_limit, OPEN_FILES_TARGET};
+
+	#[test]
+	fn raises_soft_limit_up_to_target_or_hard_limit() {
+		// コンテナの既定 (ソフト 1024、ハード 524288)。
+		assert_eq!(
+			raised_open_files_limit(Some(1_024), Some(524_288)),
+			Some(OPEN_FILES_TARGET)
+		);
+		assert_eq!(
+			raised_open_files_limit(Some(1_024), None),
+			Some(OPEN_FILES_TARGET)
+		);
+		// ハードリミットが低ければ、そこまで引き上げる。
+		assert_eq!(
+			raised_open_files_limit(Some(1_024), Some(4_096)),
+			Some(4_096)
+		);
+	}
+
+	#[test]
+	fn keeps_limits_that_need_no_change() {
+		assert_eq!(raised_open_files_limit(Some(1_048_576), None), None);
+		assert_eq!(raised_open_files_limit(None, None), None);
+		assert_eq!(raised_open_files_limit(Some(4_096), Some(4_096)), None);
+	}
+}
+#[cfg(test)]
 mod pre_data_stream_tests {
 	use super::*;
 
@@ -8545,25 +7505,9 @@ mod network_policy_tests {
 
 	fn proactive_host_config() -> ProactiveHostConfig {
 		ProactiveHostConfig {
-			initial_requests_per_second: 2.0,
-			initial_estimated_limit: None,
-			min_requests_per_second: 0.5,
-			max_requests_per_second: 2.5,
+			requests_per_second: 2.0,
 			burst: 1,
-			decrease_factor: 0.5,
-			increase_step: 0.1,
-			increase_interval_secs: 60,
-			quiet_period_secs: 120,
-			target_reject_ratio: 0.01,
-			burst_recovery_quiet_period_secs: 21_600,
-			rate_recovery_quiet_period_secs: 86_400,
-			recovery_min_samples: 1_000,
-			burst_increase_step: 1,
-			burst_decrease_observation_secs: 1_800,
-			estimated_limit_increase_step: 0.05,
-			rate_probe_observation_secs: 3_600,
-			rate_probe_min_samples: 1_000,
-			wait_429: Wait429Config::default(),
+			removed_keys: HashMap::new(),
 		}
 	}
 
@@ -8581,283 +7525,6 @@ mod network_policy_tests {
 			recovery_drain_rate_per_second: 0.0,
 			recovery_drain_burst: default_host_throttle_recovery_drain_burst(),
 			fail_open_on_wait_timeout: false,
-		}
-	}
-
-	#[test]
-	fn proactive_shadow_persistence_round_trip() {
-		let runtime = tokio::runtime::Builder::new_current_thread()
-			.enable_time()
-			.build()
-			.unwrap();
-		runtime.block_on(async {
-			let directory = std::env::temp_dir().join(format!(
-				"media-proxy-learning-{}-{}",
-				std::process::id(),
-				SystemTime::now()
-					.duration_since(SystemTime::UNIX_EPOCH)
-					.unwrap()
-					.as_nanos()
-			));
-			let path = directory.join("learning.json");
-			let mut config = throttle_config("media.example");
-			config.queue_capacity = 64;
-			config.proactive_state_path = Some(path.clone());
-			let throttle = HostThrottle::new(&config).unwrap();
-			let target = reqwest::Url::parse("https://media.example/image.webp").unwrap();
-			throttle.acquire(&target, Duration::ZERO).await.unwrap();
-			{
-				let mut states = throttle.states.lock().await;
-				let shadow = states
-					.get_mut("media.example")
-					.unwrap()
-					.proactive_shadow
-					.as_mut()
-					.unwrap();
-				let now = Instant::now();
-				shadow.rate_per_second = 0.5;
-				shadow.estimated_limit = 0.75;
-				shadow.learned_burst = 12;
-				shadow.sample_count = 50_000;
-				shadow.rate_probe = Some(RateProbeObservation {
-					started: Some(now - Duration::from_secs(300)),
-					initial_sample_count: 49_500,
-				});
-				shadow.qualified_sample_count = 9_000;
-				shadow.qualified_windows_since_increase = 2;
-				shadow.rate_limit_episodes = 6;
-				shadow.recovery_sample_count = 500;
-				shadow.recovery_rejected = 100;
-				shadow.recovery_constrained_2xx = 90;
-				shadow.burst_samples = VecDeque::from(vec![5; 20]);
-				shadow.stable_since = now - Duration::from_secs(600);
-				shadow.last_burst_blocking_429 = now - Duration::from_secs(3_600);
-				shadow.last_rate_blocking_429 = now - Duration::from_secs(300);
-				shadow.cooldown_until = now + Duration::from_secs(30);
-				shadow.burst_low_target_since = Some(now - Duration::from_secs(300));
-			}
-			throttle.persist_proactive_states().await.unwrap();
-			let saved: ProactiveStateFile =
-				serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-			let expected = &saved.hosts["media.example"];
-			let restored = HostThrottle::new(&config).unwrap();
-			{
-				let states = restored.states.lock().await;
-				let shadow = states["media.example"].proactive_shadow.as_ref().unwrap();
-				assert_eq!(shadow.rate_per_second, 0.5);
-				assert_eq!(shadow.estimated_limit, 0.75);
-				assert_eq!(shadow.learned_burst, 12);
-				assert_eq!(shadow.tokens, 0.0);
-				assert_eq!(shadow.sample_count, 50_000);
-				let probe = shadow.rate_probe.as_ref().unwrap();
-				assert_eq!(probe.initial_sample_count, 49_500);
-				assert_eq!(
-					shadow.last_refill.duration_since(probe.started.unwrap()),
-					expected.rate_probe.as_ref().unwrap().elapsed.unwrap()
-				);
-				assert!(!probe.ready(
-					shadow.last_refill,
-					shadow.sample_count,
-					&config.proactive_hosts["media.example"]
-				));
-				assert_eq!(shadow.qualified_sample_count, 9_000);
-				assert_eq!(shadow.qualified_windows_since_increase, 2);
-				assert_eq!(shadow.rate_limit_episodes, 6);
-				assert_eq!(shadow.recovery_sample_count, 500);
-				assert_eq!(shadow.recovery_rejected, 100);
-				assert_eq!(shadow.recovery_constrained_2xx, 90);
-				assert_eq!(shadow.burst_samples, VecDeque::from(vec![5; 20]));
-				assert_eq!(
-					shadow
-						.last_refill
-						.duration_since(shadow.last_burst_blocking_429),
-					expected.burst_blocking_429_elapsed
-				);
-				assert_eq!(
-					shadow
-						.last_refill
-						.duration_since(shadow.last_rate_blocking_429),
-					expected.rate_blocking_429_elapsed
-				);
-				assert_eq!(
-					shadow.last_refill.duration_since(shadow.stable_since),
-					expected.stable_elapsed
-				);
-				assert_eq!(
-					shadow.cooldown_until.duration_since(shadow.last_refill),
-					expected.cooldown_remaining
-				);
-				assert_eq!(
-					shadow
-						.last_refill
-						.duration_since(shadow.burst_low_target_since.unwrap()),
-					expected.burst_low_target_elapsed.unwrap()
-				);
-			}
-			restored.take_observations().await;
-			let replacement: ProactiveStateFile =
-				serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-			assert_eq!(replacement.hosts["media.example"].learned_burst, 12);
-			assert!(!directory.join("learning.json.tmp").exists());
-			let mut legacy = serde_json::to_value(&replacement).unwrap();
-			legacy["hosts"]["media.example"]
-				.as_object_mut()
-				.unwrap()
-				.remove("rate_probe");
-			legacy["hosts"]["media.example"]
-				.as_object_mut()
-				.unwrap()
-				.remove("burst_low_target_elapsed");
-			std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
-			let legacy_restored = HostThrottle::new(&config).unwrap();
-			assert!(legacy_restored.states.lock().await["media.example"]
-				.proactive_shadow
-				.as_ref()
-				.unwrap()
-				.burst_low_target_since
-				.is_none());
-			assert!(legacy_restored.states.lock().await["media.example"]
-				.proactive_shadow
-				.as_ref()
-				.unwrap()
-				.rate_probe
-				.is_none());
-			std::fs::remove_dir_all(directory).unwrap();
-		});
-	}
-
-	#[test]
-	fn proactive_shadow_persistence_rejects_invalid_files_and_hosts() {
-		let runtime = tokio::runtime::Builder::new_current_thread()
-			.enable_time()
-			.build()
-			.unwrap();
-		runtime.block_on(async {
-			let directory = std::env::temp_dir().join(format!(
-				"media-proxy-invalid-learning-{}-{}",
-				std::process::id(),
-				SystemTime::now()
-					.duration_since(SystemTime::UNIX_EPOCH)
-					.unwrap()
-					.as_nanos()
-			));
-			std::fs::create_dir_all(&directory).unwrap();
-			let path = directory.join("learning.json");
-			let mut config = throttle_config("media.example");
-			config.proactive_state_path = Some(path.clone());
-			for bytes in [
-				b"broken JSON".as_slice(),
-				br#"{"version":2,"hosts":{}}"#.as_slice(),
-			] {
-				std::fs::write(&path, bytes).unwrap();
-				let throttle = HostThrottle::new(&config).unwrap();
-				assert!(throttle.states.lock().await.is_empty());
-			}
-			std::fs::remove_file(&path).unwrap();
-			let throttle = HostThrottle::new(&config).unwrap();
-			let target = reqwest::Url::parse("https://media.example/image.webp").unwrap();
-			throttle.acquire(&target, Duration::ZERO).await.unwrap();
-			throttle.persist_proactive_states().await.unwrap();
-			let mut saved: ProactiveStateFile =
-				serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-			saved
-				.hosts
-				.get_mut("media.example")
-				.unwrap()
-				.rate_per_second = 0.0;
-			std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
-			let restored = HostThrottle::new(&config).unwrap();
-			assert!(restored.states.lock().await.is_empty());
-			saved
-				.hosts
-				.get_mut("media.example")
-				.unwrap()
-				.rate_per_second = 2.0;
-			saved
-				.hosts
-				.get_mut("media.example")
-				.unwrap()
-				.estimated_limit = 8.0;
-			std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
-			let mut tighter_config = config.clone();
-			tighter_config
-				.proactive_hosts
-				.get_mut("media.example")
-				.unwrap()
-				.max_requests_per_second = 4.0;
-			let restored = HostThrottle::new(&tighter_config).unwrap();
-			assert!(restored.states.lock().await.is_empty());
-			let saved_host = saved.hosts.remove("media.example").unwrap();
-			saved.hosts.insert("removed.example".to_owned(), saved_host);
-			std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
-			let restored = HostThrottle::new(&config).unwrap();
-			assert!(restored.states.lock().await.is_empty());
-			std::fs::remove_dir_all(directory).unwrap();
-		});
-	}
-
-	#[test]
-	fn proactive_shadow_persistence_write_failure_preserves_state() {
-		let runtime = tokio::runtime::Builder::new_current_thread()
-			.enable_time()
-			.build()
-			.unwrap();
-		runtime.block_on(async {
-			let directory = std::env::temp_dir().join(format!(
-				"media-proxy-unwritable-learning-{}-{}",
-				std::process::id(),
-				SystemTime::now()
-					.duration_since(SystemTime::UNIX_EPOCH)
-					.unwrap()
-					.as_nanos()
-			));
-			std::fs::create_dir_all(&directory).unwrap();
-			let path = directory.join("learning.json");
-			let mut config = throttle_config("media.example");
-			config.proactive_state_path = Some(path.clone());
-			let throttle = HostThrottle::new(&config).unwrap();
-			let target = reqwest::Url::parse("https://media.example/image.webp").unwrap();
-			throttle.acquire(&target, Duration::ZERO).await.unwrap();
-			throttle.persist_proactive_states().await.unwrap();
-			let previous = std::fs::read(&path).unwrap();
-			std::fs::create_dir(directory.join("learning.json.tmp")).unwrap();
-			assert!(throttle.persist_proactive_states().await.is_err());
-			assert_eq!(std::fs::read(&path).unwrap(), previous);
-			let observations = throttle.take_observations().await;
-			assert_eq!(observations.len(), 1);
-			let states = throttle.states.lock().await;
-			assert_eq!(
-				states["media.example"]
-					.proactive_shadow
-					.as_ref()
-					.unwrap()
-					.rate_per_second,
-				2.0
-			);
-			std::fs::remove_dir_all(directory).unwrap();
-		});
-	}
-
-	#[test]
-	fn proactive_shadow_rate_probe_configuration_defaults_and_validation() {
-		let mut legacy = serde_json::to_value(proactive_host_config()).unwrap();
-		legacy
-			.as_object_mut()
-			.unwrap()
-			.remove("rate_probe_observation_secs");
-		legacy
-			.as_object_mut()
-			.unwrap()
-			.remove("rate_probe_min_samples");
-		let restored: ProactiveHostConfig = serde_json::from_value(legacy).unwrap();
-		assert_eq!(restored.rate_probe_observation_secs, 3_600);
-		assert_eq!(restored.rate_probe_min_samples, 1_000);
-		for (seconds, samples) in [(0, 1_000), (3_600, 0)] {
-			let mut config = throttle_config("media.example");
-			let proactive = config.proactive_hosts.get_mut("media.example").unwrap();
-			proactive.rate_probe_observation_secs = seconds;
-			proactive.rate_probe_min_samples = samples;
-			assert!(HostThrottle::new(&config).is_err());
 		}
 	}
 
@@ -8884,11 +7551,15 @@ mod network_policy_tests {
 			.proactive_hosts
 			.get_mut("media.example")
 			.unwrap()
-			.min_requests_per_second = 3.0;
+			.requests_per_second = 0.0;
 		assert!(HostThrottle::new(&invalid_rate).is_err());
-		let mut invalid_path = throttle_config("media.example");
-		invalid_path.proactive_state_path = Some(PathBuf::new());
-		assert!(HostThrottle::new(&invalid_path).is_err());
+		let mut invalid_burst = throttle_config("media.example");
+		invalid_burst
+			.proactive_hosts
+			.get_mut("media.example")
+			.unwrap()
+			.burst = 0;
+		assert!(HostThrottle::new(&invalid_burst).is_err());
 	}
 
 	#[test]
@@ -8940,9 +7611,7 @@ mod network_policy_tests {
 				.proactive_hosts
 				.get_mut("slow.example")
 				.unwrap();
-			proactive.initial_requests_per_second = f64::MIN_POSITIVE;
-			proactive.min_requests_per_second = f64::MIN_POSITIVE;
-			proactive.max_requests_per_second = f64::MIN_POSITIVE;
+			proactive.requests_per_second = f64::MIN_POSITIVE;
 			let extreme_throttle = HostThrottle::new(&extreme_config).unwrap();
 			let slow = reqwest::Url::parse("https://slow.example/image.webp").unwrap();
 			for _ in 0..2 {
@@ -8954,1236 +7623,6 @@ mod network_policy_tests {
 			let extreme_observations = extreme_throttle.take_observations().await;
 			assert_eq!(extreme_observations[0].shadow_passed, 1);
 			assert_eq!(extreme_observations[0].shadow_rejected, 1);
-		});
-	}
-
-	#[test]
-	fn proactive_shadow_aimd_deduplicates_and_respects_rate_bounds() {
-		let runtime = tokio::runtime::Builder::new_current_thread()
-			.enable_time()
-			.build()
-			.unwrap();
-		runtime.block_on(async {
-			let mut config = throttle_config("media.example");
-			config
-				.proactive_hosts
-				.get_mut("media.example")
-				.unwrap()
-				.burst = 10;
-			let throttle = HostThrottle::new(&config).unwrap();
-			let target = reqwest::Url::parse("https://media.example/image.webp").unwrap();
-			let headers = reqwest::header::HeaderMap::new();
-
-			throttle
-				.observe_response(
-					&target,
-					reqwest::StatusCode::TOO_MANY_REQUESTS,
-					&headers,
-					false,
-				)
-				.await;
-			throttle
-				.observe_response(
-					&target,
-					reqwest::StatusCode::TOO_MANY_REQUESTS,
-					&headers,
-					false,
-				)
-				.await;
-			{
-				let mut states = throttle.states.lock().await;
-				let shadow = states["media.example"].proactive_shadow.as_ref().unwrap();
-				assert_eq!(shadow.rate_per_second, 1.0);
-				assert_eq!(shadow.estimated_limit, 1.8);
-				assert_eq!(shadow.learned_burst, 5);
-				assert_eq!(shadow.rate_limit_episodes, 1);
-				let shadow = states
-					.get_mut("media.example")
-					.unwrap()
-					.proactive_shadow
-					.as_mut()
-					.unwrap();
-				shadow.stable_since = Instant::now() - Duration::from_secs(121);
-				shadow.last_burst_adjustment = Instant::now() - Duration::from_secs(61);
-				shadow.burst_samples = VecDeque::from(vec![10; 10]);
-			}
-			throttle.take_observations().await;
-			assert_eq!(
-				throttle.states.lock().await["media.example"]
-					.proactive_shadow
-					.as_ref()
-					.unwrap()
-					.learned_burst,
-				5
-			);
-
-			{
-				let mut states = throttle.states.lock().await;
-				let state = states.get_mut("media.example").unwrap();
-				state.cooldown_until = Instant::now();
-				state.proactive_shadow.as_mut().unwrap().cooldown_until = Instant::now();
-			}
-			throttle
-				.observe_response(
-					&target,
-					reqwest::StatusCode::TOO_MANY_REQUESTS,
-					&headers,
-					false,
-				)
-				.await;
-			{
-				let mut states = throttle.states.lock().await;
-				let state = states.get_mut("media.example").unwrap();
-				state.window.shadow_waited = 1;
-				let shadow = state.proactive_shadow.as_mut().unwrap();
-				assert_eq!(shadow.rate_per_second, 0.5);
-				assert_eq!(shadow.learned_burst, 2);
-				assert_eq!(shadow.rate_limit_episodes, 2);
-				shadow.stable_since = Instant::now() - Duration::from_secs(120);
-				shadow.last_increase = Instant::now() - Duration::from_secs(60);
-				shadow.rate_per_second = 0.85;
-				shadow.estimated_limit = 0.9;
-				shadow.qualified_windows_since_increase = 2;
-			}
-			throttle
-				.observe_response(&target, reqwest::StatusCode::OK, &headers, false)
-				.await;
-			throttle.take_observations().await;
-			let states = throttle.states.lock().await;
-			assert_eq!(
-				states["media.example"]
-					.proactive_shadow
-					.as_ref()
-					.unwrap()
-					.rate_per_second,
-				0.9
-			);
-			assert_eq!(
-				states["media.example"]
-					.proactive_shadow
-					.as_ref()
-					.unwrap()
-					.estimated_limit,
-				0.9
-			);
-			drop(states);
-			{
-				let mut states = throttle.states.lock().await;
-				let state = states.get_mut("media.example").unwrap();
-				state.window.shadow_waited = 1;
-				let shadow = state.proactive_shadow.as_mut().unwrap();
-				shadow.last_increase = Instant::now() - Duration::from_secs(60);
-				shadow.qualified_windows_since_increase = 2;
-			}
-			throttle
-				.observe_response(&target, reqwest::StatusCode::OK, &headers, false)
-				.await;
-			throttle.take_observations().await;
-			let states = throttle.states.lock().await;
-			let shadow = states["media.example"].proactive_shadow.as_ref().unwrap();
-			assert_eq!(shadow.rate_per_second, 0.9);
-			assert_eq!(shadow.estimated_limit, 0.9);
-		});
-	}
-
-	#[test]
-	fn proactive_shadow_logs_recovery_blockers_and_limits_frequency() {
-		#[derive(Clone)]
-		struct LogWriter(Arc<std::sync::Mutex<Vec<u8>>>);
-		impl std::io::Write for LogWriter {
-			fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-				self.0.lock().unwrap().extend_from_slice(bytes);
-				Ok(bytes.len())
-			}
-			fn flush(&mut self) -> std::io::Result<()> {
-				Ok(())
-			}
-		}
-		let runtime = tokio::runtime::Builder::new_current_thread()
-			.enable_time()
-			.build()
-			.unwrap();
-		runtime.block_on(async {
-			let mut config = throttle_config("media.example");
-			config.queue_capacity = 64;
-			let throttle = HostThrottle::new(&config).unwrap();
-			let target = reqwest::Url::parse("https://media.example/image.webp").unwrap();
-			throttle.acquire(&target, Duration::ZERO).await.unwrap();
-			let mut states = throttle.states.lock().await;
-			let state = states.get_mut("media.example").unwrap();
-			let proactive = &config.proactive_hosts["media.example"];
-			let output = Arc::new(std::sync::Mutex::new(Vec::new()));
-			let writer = LogWriter(output.clone());
-			let subscriber = tracing_subscriber::fmt()
-				.without_time()
-				.with_ansi(false)
-				.with_writer(move || writer.clone())
-				.finish();
-			tracing::subscriber::with_default(subscriber, || {
-				let now = Instant::now();
-				let window = HostThrottleWindow {
-					shadow_passed: 1,
-					..HostThrottleWindow::default()
-				};
-				HostThrottle::adapt_proactive_shadow_window(
-					"media.example",
-					state,
-					proactive,
-					&window,
-					now,
-					64,
-					Duration::from_secs(10),
-				);
-				let text = String::from_utf8(output.lock().unwrap().clone()).unwrap();
-				for reason in [
-					"proactive_recovery_deferred",
-					"quiet_period",
-					"insufficient_recovery_samples",
-					"reject_pressure_below_target",
-					"no_constrained_2xx",
-					"insufficient_burst_samples",
-					"burst_429_quiet_period",
-					"rate_429_quiet_period",
-					"no_passed_2xx",
-					"no_load_evidence",
-					"insufficient_qualified_windows",
-					"increase_interval",
-					"rate_quiet_remaining_secs=",
-				] {
-					assert!(text.contains(reason), "missing diagnostic {reason}: {text}");
-				}
-				output.lock().unwrap().clear();
-				HostThrottle::adapt_proactive_shadow_window(
-					"media.example",
-					state,
-					proactive,
-					&window,
-					now + Duration::from_secs(30),
-					64,
-					Duration::from_secs(10),
-				);
-				assert!(output.lock().unwrap().is_empty());
-				HostThrottle::adapt_proactive_shadow_window(
-					"media.example",
-					state,
-					proactive,
-					&HostThrottleWindow::default(),
-					now + Duration::from_secs(60),
-					64,
-					Duration::from_secs(10),
-				);
-				assert!(output.lock().unwrap().is_empty());
-				let shadow = state.proactive_shadow.as_mut().unwrap();
-				assert_eq!(shadow.last_recovery_log, Some(now));
-				shadow.stable_since = now - Duration::from_secs(121);
-				shadow.last_burst_blocking_429 = now - Duration::from_secs(21_601);
-				shadow.last_rate_blocking_429 = now;
-				shadow.last_burst_adjustment = now - Duration::from_secs(61);
-				shadow.last_increase = now - Duration::from_secs(61);
-				shadow.estimated_limit = shadow.rate_per_second;
-				shadow.qualified_windows_since_increase = 3;
-				shadow.recovery_sample_count = 1_000;
-				shadow.recovery_rejected = 100;
-				shadow.recovery_constrained_2xx = 90;
-				shadow.burst_samples = VecDeque::from(vec![5; 10]);
-				let responses = HostThrottleWindow {
-					shadow_passed_2xx: 1,
-					..HostThrottleWindow::default()
-				};
-				HostThrottle::adapt_proactive_shadow_window(
-					"media.example",
-					state,
-					proactive,
-					&responses,
-					now + Duration::from_secs(60),
-					64,
-					Duration::from_secs(10),
-				);
-				let text = String::from_utf8(output.lock().unwrap().clone()).unwrap();
-				assert!(text.contains("burst_blockers=eligible"), "{text}");
-				assert!(
-					text.contains(
-						"rate_limit_blockers=burst_recovery_pending,rate_429_quiet_period"
-					),
-					"{text}"
-				);
-				assert!(text.contains("estimated_limit_reached"), "{text}");
-				assert!(!text.contains("insufficient_recovery_samples"), "{text}");
-				assert_eq!(state.proactive_shadow.as_ref().unwrap().learned_burst, 2);
-				output.lock().unwrap().clear();
-				let shadow = state.proactive_shadow.as_mut().unwrap();
-				shadow.learned_burst = 10;
-				shadow.burst_samples = VecDeque::from(vec![1; 10]);
-				shadow.last_rate_blocking_429 = now - Duration::from_secs(86_400);
-				shadow.recovery_sample_count = 1_000;
-				shadow.recovery_rejected = 100;
-				shadow.recovery_constrained_2xx = 90;
-				for _ in 0..3 {
-					shadow.wait_429.observe(
-						reqwest::StatusCode::TOO_MANY_REQUESTS,
-						now,
-						&proactive.wait_429,
-					);
-				}
-				HostThrottle::adapt_proactive_shadow_window(
-					"media.example",
-					state,
-					proactive,
-					&responses,
-					now + Duration::from_secs(120),
-					64,
-					Duration::from_secs(10),
-				);
-				let text = String::from_utf8(output.lock().unwrap().clone()).unwrap();
-				assert!(text.contains("burst_target_reached"), "{text}");
-				assert!(
-					text.contains("rate_limit_blockers=wait_429_short_term_pause"),
-					"{text}"
-				);
-				assert!(text.contains("wait_response_count=3"), "{text}");
-				assert!(text.contains("wait_429_count=3"), "{text}");
-				assert!(text.contains("wait_429_pause_remaining_secs=180"), "{text}");
-				assert_eq!(
-					state.proactive_shadow.as_ref().unwrap().estimated_limit,
-					2.0
-				);
-				output.lock().unwrap().clear();
-				HostThrottle::adapt_proactive_shadow_window(
-					"media.example",
-					state,
-					proactive,
-					&responses,
-					now + Duration::from_secs(300),
-					64,
-					Duration::from_secs(10),
-				);
-				let text = String::from_utf8(output.lock().unwrap().clone()).unwrap();
-				assert!(text.contains("rate_limit_blockers=eligible"), "{text}");
-				assert_eq!(
-					state.proactive_shadow.as_ref().unwrap().estimated_limit,
-					2.05
-				);
-				output.lock().unwrap().clear();
-				HostThrottle::log_proactive_recovery_deferred(
-					"media.example",
-					state.proactive_shadow.as_mut().unwrap(),
-					proactive,
-					&responses,
-					now + Duration::from_secs(360),
-					2,
-					true,
-				);
-				let text = String::from_utf8(output.lock().unwrap().clone()).unwrap();
-				assert!(text.contains("rate_probe_target_pending"), "{text}");
-				output.lock().unwrap().clear();
-				state
-					.proactive_shadow
-					.as_mut()
-					.unwrap()
-					.rate_probe
-					.as_mut()
-					.unwrap()
-					.started = Some(now + Duration::from_secs(300));
-				HostThrottle::log_proactive_recovery_deferred(
-					"media.example",
-					state.proactive_shadow.as_mut().unwrap(),
-					proactive,
-					&responses,
-					now + Duration::from_secs(420),
-					2,
-					true,
-				);
-				let text = String::from_utf8(output.lock().unwrap().clone()).unwrap();
-				assert!(text.contains("rate_probe_observation_period"), "{text}");
-				assert!(text.contains("insufficient_rate_probe_samples"), "{text}");
-				assert!(text.contains("rate_probe_remaining_secs=3480"), "{text}");
-				assert!(text.contains("rate_probe_new_samples=0"), "{text}");
-				output.lock().unwrap().clear();
-				let shadow = state.proactive_shadow.as_mut().unwrap();
-				shadow.learned_burst = 10;
-				shadow.burst_samples = VecDeque::from(vec![1; 60]);
-				shadow.burst_low_target_since = Some(now + Duration::from_secs(300));
-				HostThrottle::log_proactive_recovery_deferred(
-					"media.example",
-					shadow,
-					proactive,
-					&responses,
-					now + Duration::from_secs(480),
-					2,
-					true,
-				);
-				let text = String::from_utf8(output.lock().unwrap().clone()).unwrap();
-				assert!(
-					text.contains("burst_decrease_blockers=burst_decrease_observation_period"),
-					"{text}"
-				);
-				assert!(
-					text.contains("burst_decrease_remaining_secs=1620"),
-					"{text}"
-				);
-				output.lock().unwrap().clear();
-				HostThrottle::log_proactive_recovery_deferred(
-					"media.example",
-					shadow,
-					proactive,
-					&responses,
-					now + Duration::from_secs(2_100),
-					2,
-					true,
-				);
-				let text = String::from_utf8(output.lock().unwrap().clone()).unwrap();
-				assert!(text.contains("burst_decrease_blockers=eligible"), "{text}");
-			});
-		});
-	}
-
-	#[test]
-	fn proactive_shadow_burst_decrease_requires_sustained_low_target() {
-		let runtime = tokio::runtime::Builder::new_current_thread()
-			.enable_time()
-			.build()
-			.unwrap();
-		runtime.block_on(async {
-			let mut config = throttle_config("media.example");
-			config.queue_capacity = 64;
-			config
-				.proactive_hosts
-				.get_mut("media.example")
-				.unwrap()
-				.burst = 10;
-			let throttle = HostThrottle::new(&config).unwrap();
-			let proactive = &config.proactive_hosts["media.example"];
-			let target = reqwest::Url::parse("https://media.example/image.webp").unwrap();
-			throttle.acquire(&target, Duration::ZERO).await.unwrap();
-			let mut states = throttle.states.lock().await;
-			let state = states.get_mut("media.example").unwrap();
-			let now = Instant::now();
-			let shadow = state.proactive_shadow.as_mut().unwrap();
-			shadow.stable_since = now - Duration::from_secs(121);
-			shadow.last_burst_adjustment = now - Duration::from_secs(61);
-			shadow.burst_bucket_count = 0;
-			let window = HostThrottleWindow {
-				shadow_passed: 1,
-				..HostThrottleWindow::default()
-			};
-			for (seconds, sample, count, burst, since) in [
-				(0, 1, 59, 10, None),
-				(1, 1, 60, 10, Some(1)),
-				(1_800, 1, 60, 10, Some(1)),
-				(1_801, 8, 60, 10, None),
-				(1_802, 1, 60, 10, Some(1_802)),
-				(3_601, 1, 60, 10, Some(1_802)),
-				(3_602, 1, 60, 9, None),
-				(3_662, 1, 60, 9, Some(3_662)),
-				(5_462, 1, 60, 8, None),
-			] {
-				state.proactive_shadow.as_mut().unwrap().burst_samples =
-					VecDeque::from(vec![sample; count]);
-				HostThrottle::adapt_proactive_shadow_window(
-					"media.example",
-					state,
-					proactive,
-					&window,
-					now + Duration::from_secs(seconds),
-					64,
-					Duration::from_secs(10),
-				);
-				let shadow = state.proactive_shadow.as_ref().unwrap();
-				assert_eq!(shadow.learned_burst, burst, "at {seconds}s");
-				assert_eq!(
-					shadow.burst_low_target_since,
-					since.map(|seconds| now + Duration::from_secs(seconds))
-				);
-			}
-			state
-				.proactive_shadow
-				.as_mut()
-				.unwrap()
-				.burst_low_target_since = Some(now + Duration::from_secs(5_462));
-			HostThrottle::observe_proactive_shadow_response(
-				"media.example",
-				state,
-				proactive,
-				reqwest::StatusCode::TOO_MANY_REQUESTS,
-				now + Duration::from_secs(5_463),
-				Duration::from_secs(5),
-				Some(ProactiveShadowDecision::Pass),
-			);
-			let shadow = state.proactive_shadow.as_ref().unwrap();
-			assert_eq!(shadow.learned_burst, 4);
-			assert!(shadow.burst_low_target_since.is_none());
-		});
-	}
-
-	#[test]
-	fn proactive_shadow_burst_decrease_configuration_defaults_and_validation() {
-		let mut legacy = serde_json::to_value(proactive_host_config()).unwrap();
-		legacy
-			.as_object_mut()
-			.unwrap()
-			.remove("burst_decrease_observation_secs");
-		let restored: ProactiveHostConfig = serde_json::from_value(legacy).unwrap();
-		assert_eq!(restored.burst_decrease_observation_secs, 1_800);
-		let mut config = throttle_config("media.example");
-		config
-			.proactive_hosts
-			.get_mut("media.example")
-			.unwrap()
-			.burst_decrease_observation_secs = 0;
-		assert!(HostThrottle::new(&config).is_err());
-	}
-
-	#[test]
-	fn proactive_shadow_learns_rate_and_burst_from_window_pressure() {
-		let runtime = tokio::runtime::Builder::new_current_thread()
-			.enable_time()
-			.build()
-			.unwrap();
-		runtime.block_on(async {
-			let mut config = throttle_config("media.example");
-			config.queue_capacity = 256;
-			let proactive = config.proactive_hosts.get_mut("media.example").unwrap();
-			proactive.burst_recovery_quiet_period_secs = 1;
-			proactive.recovery_min_samples = 1;
-			let throttle = HostThrottle::new(&config).unwrap();
-			let target = reqwest::Url::parse("https://media.example/image.webp").unwrap();
-			throttle
-				.acquire(&target, Duration::from_secs(2))
-				.await
-				.unwrap();
-			{
-				let mut states = throttle.states.lock().await;
-				let state = states.get_mut("media.example").unwrap();
-				state.window.responses_2xx = 10;
-				state.window.shadow_passed_2xx = 10;
-				state.window.shadow_waited = 8;
-				state.window.shadow_waited_2xx = 8;
-				state.window.shadow_rejected = 2;
-				state.window.shadow_rejected_2xx = 2;
-				let shadow = state.proactive_shadow.as_mut().unwrap();
-				shadow.stable_since = Instant::now() - Duration::from_secs(121);
-				shadow.last_burst_blocking_429 = Instant::now() - Duration::from_secs(2);
-				shadow.last_rate_blocking_429 = Instant::now() - Duration::from_secs(2);
-				shadow.last_increase = Instant::now() - Duration::from_secs(61);
-				shadow.last_burst_adjustment = Instant::now() - Duration::from_secs(61);
-				shadow.qualified_windows_since_increase = 2;
-				shadow.burst_samples = VecDeque::from(vec![8; 10]);
-				shadow.burst_low_target_since = Some(Instant::now() - Duration::from_secs(600));
-			}
-
-			throttle.take_observations().await;
-			let states = throttle.states.lock().await;
-			let shadow = states["media.example"].proactive_shadow.as_ref().unwrap();
-			assert_eq!(shadow.rate_per_second, 2.1);
-			assert_eq!(shadow.learned_burst, 2);
-			assert!(shadow.burst_low_target_since.is_none());
-			assert_eq!(shadow.sample_count, 1);
-			assert_eq!(shadow.qualified_sample_count, 10);
-		});
-	}
-
-	#[test]
-	fn proactive_shadow_does_not_increase_without_load_evidence() {
-		let runtime = tokio::runtime::Builder::new_current_thread()
-			.enable_time()
-			.build()
-			.unwrap();
-		runtime.block_on(async {
-			let throttle = HostThrottle::new(&throttle_config("media.example")).unwrap();
-			let target = reqwest::Url::parse("https://media.example/image.webp").unwrap();
-			let permit = throttle
-				.acquire(&target, Duration::from_secs(2))
-				.await
-				.unwrap();
-			throttle
-				.observe_response_with_shadow(
-					&target,
-					reqwest::StatusCode::OK,
-					&reqwest::header::HeaderMap::new(),
-					false,
-					permit.shadow_decision,
-				)
-				.await;
-			{
-				let mut states = throttle.states.lock().await;
-				let shadow = states
-					.get_mut("media.example")
-					.unwrap()
-					.proactive_shadow
-					.as_mut()
-					.unwrap();
-				shadow.stable_since = Instant::now() - Duration::from_secs(121);
-				shadow.last_increase = Instant::now() - Duration::from_secs(61);
-			}
-
-			throttle.take_observations().await;
-			let states = throttle.states.lock().await;
-			let shadow = states["media.example"].proactive_shadow.as_ref().unwrap();
-			assert_eq!(shadow.rate_per_second, 2.0);
-			assert_eq!(shadow.qualified_sample_count, 0);
-		});
-	}
-
-	#[test]
-	fn proactive_shadow_increases_at_load_evidence_threshold() {
-		let runtime = tokio::runtime::Builder::new_current_thread()
-			.enable_time()
-			.build()
-			.unwrap();
-		runtime.block_on(async {
-			let throttle = HostThrottle::new(&throttle_config("media.example")).unwrap();
-			let target = reqwest::Url::parse("https://media.example/image.webp").unwrap();
-			throttle
-				.acquire(&target, Duration::from_secs(2))
-				.await
-				.unwrap();
-			{
-				let mut states = throttle.states.lock().await;
-				let state = states.get_mut("media.example").unwrap();
-				state.window.shadow_passed = 16;
-				state.window.shadow_passed_2xx = 16;
-				let shadow = state.proactive_shadow.as_mut().unwrap();
-				shadow.stable_since = Instant::now() - Duration::from_secs(121);
-				shadow.last_increase = Instant::now() - Duration::from_secs(61);
-				shadow.qualified_windows_since_increase = 2;
-			}
-
-			throttle.take_observations().await;
-			let states = throttle.states.lock().await;
-			let shadow = states["media.example"].proactive_shadow.as_ref().unwrap();
-			assert_eq!(shadow.rate_per_second, 2.1);
-			assert_eq!(shadow.qualified_sample_count, 16);
-		});
-	}
-
-	#[test]
-	fn proactive_shadow_wait_429_configuration_defaults_and_validation() {
-		let partial: Wait429Config =
-			serde_json::from_value(serde_json::json!({"max_ratio": 0.1})).unwrap();
-		assert_eq!(partial.window_secs, 300);
-		assert_eq!(partial.max_ratio, 0.1);
-		let mut legacy = serde_json::to_value(proactive_host_config()).unwrap();
-		legacy.as_object_mut().unwrap().remove("wait_429");
-		let legacy: ProactiveHostConfig = serde_json::from_value(legacy).unwrap();
-		assert_eq!(legacy.wait_429.pause_secs, 300);
-		let invalid = [
-			Wait429Config {
-				window_secs: 0,
-				..Wait429Config::default()
-			},
-			Wait429Config {
-				window_secs: 3_601,
-				..Wait429Config::default()
-			},
-			Wait429Config {
-				min_samples: 0,
-				..Wait429Config::default()
-			},
-			Wait429Config {
-				max_ratio: 0.0,
-				..Wait429Config::default()
-			},
-			Wait429Config {
-				max_ratio: f64::NAN,
-				..Wait429Config::default()
-			},
-			Wait429Config {
-				max_ratio: 1.01,
-				..Wait429Config::default()
-			},
-			Wait429Config {
-				consecutive_threshold: 0,
-				..Wait429Config::default()
-			},
-			Wait429Config {
-				pause_secs: 0,
-				..Wait429Config::default()
-			},
-			Wait429Config {
-				pause_secs: 86_401,
-				..Wait429Config::default()
-			},
-		];
-		for wait in invalid {
-			let mut config = throttle_config("media.example");
-			config
-				.proactive_hosts
-				.get_mut("media.example")
-				.unwrap()
-				.wait_429 = wait;
-			assert!(HostThrottle::new(&config).is_err());
-		}
-	}
-
-	#[test]
-	fn proactive_shadow_wait_429_ratio_requires_samples_and_expires() {
-		let now = Instant::now();
-		let config = Wait429Config::default();
-		let mut low_ratio = Wait429State::default();
-		for _ in 0..100 {
-			low_ratio.observe(reqwest::StatusCode::OK, now, &config);
-		}
-		low_ratio.observe(reqwest::StatusCode::TOO_MANY_REQUESTS, now, &config);
-		assert_eq!(low_ratio.counts(now, &config), (101, 1));
-		assert!(low_ratio.pause_remaining(now).is_zero());
-		let mut sparse = Wait429State::default();
-		for status in [
-			reqwest::StatusCode::TOO_MANY_REQUESTS,
-			reqwest::StatusCode::OK,
-			reqwest::StatusCode::TOO_MANY_REQUESTS,
-		] {
-			sparse.observe(status, now, &config);
-		}
-		assert!(sparse.pause_remaining(now).is_zero());
-		let mut high_ratio = Wait429State::default();
-		for _ in 0..19 {
-			high_ratio.observe(reqwest::StatusCode::OK, now, &config);
-		}
-		high_ratio.observe(reqwest::StatusCode::TOO_MANY_REQUESTS, now, &config);
-		assert_eq!(high_ratio.counts(now, &config), (20, 1));
-		assert_eq!(high_ratio.pause_remaining(now), Duration::from_secs(300));
-		high_ratio.observe(
-			reqwest::StatusCode::TOO_MANY_REQUESTS,
-			now + Duration::from_secs(1),
-			&config,
-		);
-		assert_eq!(
-			high_ratio.paused_until,
-			Some(now + Duration::from_secs(301))
-		);
-		high_ratio.observe(
-			reqwest::StatusCode::OK,
-			now + Duration::from_secs(2),
-			&config,
-		);
-		assert_eq!(
-			high_ratio.paused_until,
-			Some(now + Duration::from_secs(301))
-		);
-		assert_eq!(
-			high_ratio.counts(now + Duration::from_secs(300), &config),
-			(2, 1)
-		);
-		assert!(high_ratio
-			.pause_remaining(now + Duration::from_secs(301))
-			.is_zero());
-		assert_eq!(
-			high_ratio.counts(now + Duration::from_secs(302), &config),
-			(0, 0)
-		);
-	}
-
-	#[test]
-	fn proactive_shadow_wait_429_consecutive_resets_on_response_and_idle() {
-		let now = Instant::now();
-		let config = Wait429Config {
-			min_samples: 100,
-			..Wait429Config::default()
-		};
-		let mut state = Wait429State::default();
-		for (offset, status) in [
-			(0, reqwest::StatusCode::TOO_MANY_REQUESTS),
-			(1, reqwest::StatusCode::TOO_MANY_REQUESTS),
-			(2, reqwest::StatusCode::OK),
-			(3, reqwest::StatusCode::TOO_MANY_REQUESTS),
-			(4, reqwest::StatusCode::TOO_MANY_REQUESTS),
-		] {
-			state.observe(status, now + Duration::from_secs(offset), &config);
-		}
-		assert_eq!(state.consecutive, 2);
-		assert!(state
-			.pause_remaining(now + Duration::from_secs(4))
-			.is_zero());
-		state.observe(
-			reqwest::StatusCode::TOO_MANY_REQUESTS,
-			now + Duration::from_secs(5),
-			&config,
-		);
-		assert_eq!(
-			state.pause_remaining(now + Duration::from_secs(5)),
-			Duration::from_secs(300)
-		);
-		state.observe(
-			reqwest::StatusCode::TOO_MANY_REQUESTS,
-			now + Duration::from_secs(306),
-			&config,
-		);
-		assert_eq!(state.consecutive, 1);
-		assert_eq!(
-			state.counts(now + Duration::from_secs(306), &config),
-			(1, 1)
-		);
-		assert!(state
-			.pause_remaining(now + Duration::from_secs(306))
-			.is_zero());
-	}
-
-	#[test]
-	fn proactive_shadow_wait_429_pauses_only_short_term_rate_recovery() {
-		let runtime = tokio::runtime::Builder::new_current_thread()
-			.enable_time()
-			.build()
-			.unwrap();
-		runtime.block_on(async {
-			let mut config = throttle_config("media.example");
-			config.queue_capacity = 64;
-			let proactive = config.proactive_hosts.get_mut("media.example").unwrap();
-			proactive.burst = 10;
-			proactive.initial_estimated_limit = Some(2.0);
-			proactive.recovery_min_samples = 1;
-			let throttle = HostThrottle::new(&config).unwrap();
-			let proactive = &config.proactive_hosts["media.example"];
-			let target = reqwest::Url::parse("https://media.example/image.webp").unwrap();
-			throttle.acquire(&target, Duration::ZERO).await.unwrap();
-			let mut states = throttle.states.lock().await;
-			let state = states.get_mut("media.example").unwrap();
-			let now = Instant::now();
-			let shadow = state.proactive_shadow.as_mut().unwrap();
-			shadow.stable_since = now - Duration::from_secs(121);
-			shadow.last_burst_blocking_429 = now - Duration::from_secs(86_401);
-			shadow.last_rate_blocking_429 = now - Duration::from_secs(86_401);
-			shadow.last_increase = now - Duration::from_secs(61);
-			shadow.burst_samples = VecDeque::from(vec![1; 10]);
-			let passed_clock = shadow.last_rate_blocking_429;
-			let window = HostThrottleWindow {
-				shadow_passed: 1,
-				shadow_passed_2xx: 1,
-				shadow_rejected: 2,
-				shadow_rejected_2xx: 2,
-				..HostThrottleWindow::default()
-			};
-			HostThrottle::observe_proactive_shadow_response(
-				"media.example",
-				state,
-				proactive,
-				reqwest::StatusCode::TOO_MANY_REQUESTS,
-				now,
-				Duration::from_secs(5),
-				Some(ProactiveShadowDecision::Wait),
-			);
-			HostThrottle::adapt_proactive_shadow_window(
-				"media.example",
-				state,
-				proactive,
-				&window,
-				now,
-				64,
-				Duration::from_secs(10),
-			);
-			assert_eq!(
-				state.proactive_shadow.as_ref().unwrap().estimated_limit,
-				2.05
-			);
-			assert_eq!(
-				state
-					.proactive_shadow
-					.as_ref()
-					.unwrap()
-					.last_rate_blocking_429,
-				passed_clock
-			);
-			state.proactive_shadow.as_mut().unwrap().estimated_limit = 2.0;
-			state.proactive_shadow.as_mut().unwrap().rate_probe = None;
-			for _ in 0..2 {
-				HostThrottle::observe_proactive_shadow_response(
-					"media.example",
-					state,
-					proactive,
-					reqwest::StatusCode::TOO_MANY_REQUESTS,
-					now,
-					Duration::from_secs(5),
-					Some(ProactiveShadowDecision::Wait),
-				);
-			}
-			HostThrottle::adapt_proactive_shadow_window(
-				"media.example",
-				state,
-				proactive,
-				&window,
-				now,
-				64,
-				Duration::from_secs(10),
-			);
-			assert_eq!(
-				state.proactive_shadow.as_ref().unwrap().estimated_limit,
-				2.0
-			);
-			HostThrottle::adapt_proactive_shadow_window(
-				"media.example",
-				state,
-				proactive,
-				&window,
-				now + Duration::from_secs(299),
-				64,
-				Duration::from_secs(10),
-			);
-			assert_eq!(
-				state.proactive_shadow.as_ref().unwrap().estimated_limit,
-				2.0
-			);
-			HostThrottle::adapt_proactive_shadow_window(
-				"media.example",
-				state,
-				proactive,
-				&window,
-				now + Duration::from_secs(300),
-				64,
-				Duration::from_secs(10),
-			);
-			assert_eq!(
-				state.proactive_shadow.as_ref().unwrap().estimated_limit,
-				2.05
-			);
-			let pass_incident = now + Duration::from_secs(301);
-			HostThrottle::observe_proactive_shadow_response(
-				"media.example",
-				state,
-				proactive,
-				reqwest::StatusCode::TOO_MANY_REQUESTS,
-				pass_incident,
-				Duration::from_secs(5),
-				Some(ProactiveShadowDecision::Pass),
-			);
-			let limit = state.proactive_shadow.as_ref().unwrap().estimated_limit;
-			assert_eq!(
-				state
-					.proactive_shadow
-					.as_ref()
-					.unwrap()
-					.last_rate_blocking_429,
-				pass_incident
-			);
-			HostThrottle::adapt_proactive_shadow_window(
-				"media.example",
-				state,
-				proactive,
-				&window,
-				pass_incident + Duration::from_secs(86_399),
-				64,
-				Duration::from_secs(10),
-			);
-			assert_eq!(
-				state.proactive_shadow.as_ref().unwrap().estimated_limit,
-				limit
-			);
-			HostThrottle::adapt_proactive_shadow_window(
-				"media.example",
-				state,
-				proactive,
-				&window,
-				pass_incident + Duration::from_secs(86_400),
-				64,
-				Duration::from_secs(10),
-			);
-			assert!(state.proactive_shadow.as_ref().unwrap().estimated_limit > limit);
-			assert_eq!(state.window.shadow_waited_responses, 3);
-			assert_eq!(state.window.shadow_waited_429, 3);
-			assert_eq!(state.window.shadow_passed_responses, 1);
-			assert_eq!(state.window.shadow_passed_429, 1);
-		});
-	}
-
-	#[test]
-	fn proactive_shadow_wait_429_state_survives_restore_and_migrates_legacy_clock() {
-		let runtime = tokio::runtime::Builder::new_current_thread()
-			.enable_time()
-			.build()
-			.unwrap();
-		runtime.block_on(async {
-			let config = throttle_config("media.example");
-			let proactive = &config.proactive_hosts["media.example"];
-			let throttle = HostThrottle::new(&config).unwrap();
-			let target = reqwest::Url::parse("https://media.example/image.webp").unwrap();
-			throttle.acquire(&target, Duration::ZERO).await.unwrap();
-			let mut states = throttle.states.lock().await;
-			let shadow = states
-				.get_mut("media.example")
-				.unwrap()
-				.proactive_shadow
-				.as_mut()
-				.unwrap();
-			let now = Instant::now();
-			shadow.last_burst_blocking_429 = now - Duration::from_secs(86_401);
-			shadow.last_rate_blocking_429 = now - Duration::from_secs(10);
-			for _ in 0..3 {
-				shadow.wait_429.observe(
-					reqwest::StatusCode::TOO_MANY_REQUESTS,
-					now,
-					&proactive.wait_429,
-				);
-			}
-			let bytes = serde_json::to_vec(&SavedProactiveState::capture(shadow, now)).unwrap();
-			let saved: SavedProactiveState = serde_json::from_slice(&bytes).unwrap();
-			let restarted = now + Duration::from_secs(3_600);
-			saved.restore(shadow, restarted, &proactive.wait_429);
-			assert_eq!(
-				shadow.wait_429.counts(restarted, &proactive.wait_429),
-				(3, 3)
-			);
-			assert_eq!(shadow.wait_429.consecutive, 3);
-			assert_eq!(
-				shadow.wait_429.pause_remaining(restarted),
-				Duration::from_secs(300)
-			);
-			let saved: SavedProactiveState = serde_json::from_slice(&bytes).unwrap();
-			let shorter = Wait429Config {
-				pause_secs: 60,
-				..Wait429Config::default()
-			};
-			saved.restore(shadow, restarted, &shorter);
-			assert_eq!(
-				shadow.wait_429.pause_remaining(restarted),
-				Duration::from_secs(60)
-			);
-			let mut legacy: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-			legacy.as_object_mut().unwrap().remove("wait_429");
-			let saved: SavedProactiveState = serde_json::from_value(legacy).unwrap();
-			shadow.wait_429 = Wait429State::default();
-			saved.restore(shadow, restarted, &proactive.wait_429);
-			assert_eq!(
-				shadow.last_rate_blocking_429,
-				shadow.last_burst_blocking_429
-			);
-			assert_eq!(
-				restarted.duration_since(shadow.last_rate_blocking_429),
-				Duration::from_secs(86_401)
-			);
-			assert!(shadow.wait_429.pause_remaining(restarted).is_zero());
-		});
-	}
-
-	#[test]
-	fn proactive_shadow_429_blocks_recovery_by_decision() {
-		let runtime = tokio::runtime::Builder::new_current_thread()
-			.enable_time()
-			.build()
-			.unwrap();
-		runtime.block_on(async {
-			let throttle = HostThrottle::new(&throttle_config("media.example")).unwrap();
-			let target = reqwest::Url::parse("https://media.example/image.webp").unwrap();
-			let headers = reqwest::header::HeaderMap::new();
-
-			let passed = throttle
-				.acquire(&target, Duration::from_secs(2))
-				.await
-				.unwrap();
-			assert_eq!(passed.shadow_decision, Some(ProactiveShadowDecision::Pass));
-			{
-				let mut states = throttle.states.lock().await;
-				let shadow = states
-					.get_mut("media.example")
-					.unwrap()
-					.proactive_shadow
-					.as_mut()
-					.unwrap();
-				shadow.stable_since = Instant::now() - Duration::from_secs(1_000);
-				shadow.last_burst_blocking_429 = Instant::now() - Duration::from_secs(1_000);
-				shadow.last_rate_blocking_429 = Instant::now() - Duration::from_secs(1_000);
-				shadow.recovery_sample_count = 100;
-				shadow.recovery_rejected = 50;
-				shadow.recovery_constrained_2xx = 50;
-				shadow.burst_samples = VecDeque::from(vec![5; 10]);
-			}
-
-			throttle
-				.observe_response_with_shadow(
-					&target,
-					reqwest::StatusCode::TOO_MANY_REQUESTS,
-					&headers,
-					false,
-					Some(ProactiveShadowDecision::Reject),
-				)
-				.await;
-			let states = throttle.states.lock().await;
-			let shadow = states["media.example"].proactive_shadow.as_ref().unwrap();
-			assert_eq!(shadow.rate_per_second, 2.0);
-			assert_eq!(shadow.recovery_sample_count, 100);
-			assert_eq!(shadow.recovery_rejected, 50);
-			assert_eq!(shadow.recovery_constrained_2xx, 50);
-			assert_eq!(shadow.burst_samples.len(), 10);
-			assert!(shadow.stable_since.elapsed() >= Duration::from_secs(1_000));
-			assert!(shadow.last_burst_blocking_429.elapsed() >= Duration::from_secs(1_000));
-			assert!(shadow.last_rate_blocking_429.elapsed() >= Duration::from_secs(1_000));
-			drop(states);
-
-			throttle
-				.observe_response_with_shadow(
-					&target,
-					reqwest::StatusCode::TOO_MANY_REQUESTS,
-					&headers,
-					false,
-					Some(ProactiveShadowDecision::Wait),
-				)
-				.await;
-			let states = throttle.states.lock().await;
-			let shadow = states["media.example"].proactive_shadow.as_ref().unwrap();
-			assert_eq!(shadow.rate_per_second, 2.0);
-			assert_eq!(shadow.recovery_sample_count, 100);
-			assert_eq!(shadow.burst_samples.len(), 10);
-			assert!(shadow.last_burst_blocking_429.elapsed() >= Duration::from_secs(1_000));
-			assert!(shadow.last_rate_blocking_429.elapsed() >= Duration::from_secs(1_000));
-			assert_eq!(
-				shadow
-					.wait_429
-					.counts(Instant::now(), &Wait429Config::default()),
-				(1, 1)
-			);
-			assert!(shadow.wait_429.pause_remaining(Instant::now()).is_zero());
-			drop(states);
-
-			throttle
-				.observe_response_with_shadow(
-					&target,
-					reqwest::StatusCode::TOO_MANY_REQUESTS,
-					&headers,
-					false,
-					Some(ProactiveShadowDecision::Pass),
-				)
-				.await;
-			let states = throttle.states.lock().await;
-			let shadow = states["media.example"].proactive_shadow.as_ref().unwrap();
-			assert_eq!(shadow.rate_per_second, 1.0);
-			assert_eq!(shadow.recovery_sample_count, 0);
-			assert!(shadow.burst_samples.is_empty());
-			assert!(shadow.stable_since.elapsed() < Duration::from_secs(1));
-			assert!(shadow.last_burst_blocking_429.elapsed() < Duration::from_secs(1));
-			assert!(shadow.last_rate_blocking_429.elapsed() < Duration::from_secs(1));
-		});
-	}
-
-	#[test]
-	fn proactive_shadow_recovers_estimated_limit_after_burst_is_sufficient() {
-		let runtime = tokio::runtime::Builder::new_current_thread()
-			.enable_time()
-			.build()
-			.unwrap();
-		runtime.block_on(async {
-			let mut config = throttle_config("media.example");
-			let proactive = config.proactive_hosts.get_mut("media.example").unwrap();
-			proactive.initial_estimated_limit = Some(2.0);
-			proactive.burst = 10;
-			proactive.recovery_min_samples = 1;
-			proactive.rate_recovery_quiet_period_secs = 1;
-			let throttle = HostThrottle::new(&config).unwrap();
-			let target = reqwest::Url::parse("https://media.example/image.webp").unwrap();
-			throttle
-				.acquire(&target, Duration::from_secs(2))
-				.await
-				.unwrap();
-
-			{
-				let mut states = throttle.states.lock().await;
-				let state = states.get_mut("media.example").unwrap();
-				state.window.shadow_passed = 1;
-				state.window.shadow_passed_2xx = 1;
-				state.window.shadow_rejected = 2;
-				state.window.shadow_rejected_2xx = 2;
-				let shadow = state.proactive_shadow.as_mut().unwrap();
-				shadow.stable_since = Instant::now() - Duration::from_secs(121);
-				shadow.last_burst_blocking_429 = Instant::now() - Duration::from_secs(2);
-				shadow.last_rate_blocking_429 = Instant::now() - Duration::from_secs(2);
-				shadow.last_increase = Instant::now() - Duration::from_secs(61);
-				shadow.qualified_windows_since_increase = 2;
-				shadow.burst_samples = VecDeque::from(vec![1; 10]);
-			}
-
-			throttle.take_observations().await;
-			let mut states = throttle.states.lock().await;
-			let state = states.get_mut("media.example").unwrap();
-			let shadow = state.proactive_shadow.as_ref().unwrap();
-			assert_eq!(shadow.learned_burst, 10);
-			assert_eq!(shadow.estimated_limit, 2.05);
-			assert_eq!(shadow.rate_per_second, 2.05);
-			assert_eq!(shadow.recovery_sample_count, 0);
-			let proactive = &config.proactive_hosts["media.example"];
-			let probe = shadow.rate_probe.as_ref().unwrap();
-			let started = probe.started.unwrap();
-			let baseline = probe.initial_sample_count;
-			assert!(!probe.ready(
-				started + Duration::from_secs(3_599),
-				baseline + 1_000,
-				proactive
-			));
-			let window = HostThrottleWindow {
-				shadow_passed: 1,
-				shadow_passed_2xx: 1,
-				shadow_rejected: 2,
-				shadow_rejected_2xx: 2,
-				..HostThrottleWindow::default()
-			};
-			for (samples, expected) in [(999, 2.05), (1_000, 2.10)] {
-				state.proactive_shadow.as_mut().unwrap().sample_count = baseline + samples;
-				HostThrottle::adapt_proactive_shadow_window(
-					"media.example",
-					state,
-					proactive,
-					&window,
-					started + Duration::from_secs(3_600),
-					64,
-					Duration::from_secs(10),
-				);
-				assert!(
-					(state.proactive_shadow.as_ref().unwrap().estimated_limit - expected).abs()
-						< 1e-10
-				);
-			}
-			let shadow = state.proactive_shadow.as_mut().unwrap();
-			assert!(shadow.rate_probe.as_ref().unwrap().started.is_none());
-			let pending: SavedProactiveState = serde_json::from_value(
-				serde_json::to_value(SavedProactiveState::capture(
-					shadow,
-					started + Duration::from_secs(3_600),
-				))
-				.unwrap(),
-			)
-			.unwrap();
-			pending.restore(
-				shadow,
-				started + Duration::from_secs(3_601),
-				&proactive.wait_429,
-			);
-			assert!(shadow.rate_probe.as_ref().unwrap().started.is_none());
-			assert!(!shadow.rate_probe.as_ref().unwrap().ready(
-				started + Duration::from_secs(10_000),
-				baseline + 10_000,
-				proactive
-			));
-			HostThrottle::adapt_proactive_shadow_window(
-				"media.example",
-				state,
-				proactive,
-				&window,
-				started + Duration::from_secs(3_602),
-				64,
-				Duration::from_secs(10),
-			);
-			assert_eq!(
-				state
-					.proactive_shadow
-					.as_ref()
-					.unwrap()
-					.rate_probe
-					.as_ref()
-					.unwrap()
-					.started,
-				Some(started + Duration::from_secs(3_602))
-			);
-			HostThrottle::observe_proactive_shadow_response(
-				"media.example",
-				state,
-				proactive,
-				reqwest::StatusCode::TOO_MANY_REQUESTS,
-				started + Duration::from_secs(3_603),
-				Duration::from_secs(5),
-				Some(ProactiveShadowDecision::Pass),
-			);
-			let shadow = state.proactive_shadow.as_ref().unwrap();
-			assert!(shadow.rate_probe.is_none());
-			assert!(shadow.estimated_limit < 2.10);
-			assert_eq!(
-				shadow.last_rate_blocking_429,
-				started + Duration::from_secs(3_603)
-			);
 		});
 	}
 
@@ -10489,13 +7928,11 @@ mod network_policy_tests {
 			assert!(started.elapsed() >= Duration::from_millis(40));
 			drop(recovery);
 
+			// The recovery acquire reuses the first decision instead of deciding again.
 			let states = throttle.states.lock().await;
+			let window = &states["media.example"].window;
 			assert_eq!(
-				states["media.example"]
-					.proactive_shadow
-					.as_ref()
-					.unwrap()
-					.sample_count,
+				window.shadow_passed + window.shadow_waited + window.shadow_rejected,
 				2
 			);
 		});
@@ -10541,7 +7978,7 @@ mod network_policy_tests {
 	}
 
 	#[test]
-	fn host_throttle_deadline_fallback_uses_safe_learned_rate_when_mature() {
+	fn host_throttle_deadline_fallback_uses_fixed_proactive_rate() {
 		let runtime = tokio::runtime::Builder::new_current_thread()
 			.enable_time()
 			.build()
@@ -10556,18 +7993,20 @@ mod network_policy_tests {
 			let mut states = throttle.states.lock().await;
 			let state = states.get_mut("media.example").unwrap();
 			state.rate_per_second = 4.0;
-			let shadow = state.proactive_shadow.as_mut().unwrap();
-			shadow.rate_per_second = 0.5;
-			shadow.qualified_sample_count = PROACTIVE_SHADOW_FALLBACK_MIN_QUALIFIED_SAMPLES - 1;
+			// The fixed proactive rate (2.0) caps the fallback rate.
+			assert_eq!(throttle.deadline_fallback_rate(state), 2.0);
+			state.rate_per_second = 1.0;
+			assert_eq!(throttle.deadline_fallback_rate(state), 1.0);
+			let other = reqwest::Url::parse("https://other.example/image.webp").unwrap();
+			drop(states);
+			throttle
+				.acquire(&other, Duration::from_millis(100))
+				.await
+				.unwrap();
+			let mut states = throttle.states.lock().await;
+			let state = states.get_mut("other.example").unwrap();
+			state.rate_per_second = 4.0;
 			assert_eq!(throttle.deadline_fallback_rate(state), 4.0);
-			state
-				.proactive_shadow
-				.as_mut()
-				.unwrap()
-				.qualified_sample_count = PROACTIVE_SHADOW_FALLBACK_MIN_QUALIFIED_SAMPLES;
-			assert_eq!(throttle.deadline_fallback_rate(state), 4.0);
-			state.proactive_shadow.as_mut().unwrap().rate_limit_episodes = 1;
-			assert_eq!(throttle.deadline_fallback_rate(state), 0.5);
 		});
 	}
 
@@ -10878,9 +8317,7 @@ mod network_policy_tests {
 			let mut config = throttle_config("media.example");
 			config.queue_capacity = 1;
 			let proactive = config.proactive_hosts.get_mut("media.example").unwrap();
-			proactive.initial_requests_per_second = 8.0;
-			proactive.initial_estimated_limit = Some(8.0);
-			proactive.max_requests_per_second = 8.0;
+			proactive.requests_per_second = 8.0;
 			let throttle = HostThrottle::new(&config).unwrap();
 			let target = reqwest::Url::parse("https://media.example/image.webp").unwrap();
 			let first = throttle
@@ -11107,9 +8544,7 @@ mod network_policy_tests {
 		runtime.block_on(async {
 			let mut config = throttle_config("media.example");
 			let proactive = config.proactive_hosts.get_mut("media.example").unwrap();
-			proactive.initial_requests_per_second = 8.0;
-			proactive.initial_estimated_limit = Some(8.0);
-			proactive.max_requests_per_second = 8.0;
+			proactive.requests_per_second = 8.0;
 			let throttle = HostThrottle::new(&config).unwrap();
 			let target = reqwest::Url::parse("https://media.example/image.webp").unwrap();
 			let budget = Duration::from_secs(2);
@@ -11178,14 +8613,28 @@ mod network_policy_tests {
 	}
 
 	#[test]
-	fn proactive_host_config_ignores_removed_mode_key() {
-		// Deployed configs may still carry the removed `mode` key.
-		let mut value = serde_json::to_value(proactive_host_config()).unwrap();
-		value
-			.as_object_mut()
-			.unwrap()
-			.insert("mode".to_owned(), serde_json::json!("wait_only"));
-		assert!(serde_json::from_value::<ProactiveHostConfig>(value).is_ok());
+	fn proactive_host_config_ignores_removed_learner_keys() {
+		// Deployed configs may still carry the removed `mode` key and learner settings.
+		let value = serde_json::json!({
+			"requests_per_second": 0.6,
+			"burst": 14,
+			"mode": "wait_only",
+			"initial_requests_per_second": 0.5,
+			"min_requests_per_second": 0.5,
+			"wait_429": { "window_secs": 300 }
+		});
+		let config: ProactiveHostConfig = serde_json::from_value(value).unwrap();
+		assert_eq!(config.requests_per_second, 0.6);
+		assert_eq!(config.burst, 14);
+		assert_eq!(config.removed_keys.len(), 4);
+		let mut throttle_config = throttle_config("media.example");
+		throttle_config
+			.proactive_hosts
+			.insert("media.example".to_owned(), config);
+		assert!(HostThrottle::new(&throttle_config).is_ok());
+		// The fixed rate is required.
+		let missing = serde_json::json!({ "burst": 14, "initial_requests_per_second": 0.5 });
+		assert!(serde_json::from_value::<ProactiveHostConfig>(missing).is_err());
 	}
 
 	#[test]
@@ -11198,12 +8647,9 @@ mod network_policy_tests {
 			.proactive_hosts
 			.get("media.misskeyusercontent.com")
 			.unwrap();
-		assert_eq!(proactive.initial_requests_per_second, 0.5642550371870102);
-		assert_eq!(proactive.initial_estimated_limit, Some(0.5642550371870102));
-		assert_eq!(proactive.min_requests_per_second, 0.5);
-		assert_eq!(proactive.max_requests_per_second, 8.0);
-		assert_eq!(proactive.burst, 1);
-		assert_eq!(proactive.target_reject_ratio, 0.01);
+		assert_eq!(proactive.requests_per_second, 0.6);
+		assert_eq!(proactive.burst, 14);
+		assert!(proactive.removed_keys.is_empty());
 	}
 
 	fn test_dns_cache(timeout: Duration) -> DnsCache {
